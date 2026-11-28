@@ -302,7 +302,23 @@ impl ClusterHandle {
     /// this for every cluster every 10s, and `fetch_metadata(None)` answers
     /// "is it up, how many brokers" by shipping every partition of every
     /// topic — megabytes on a large cluster, for a dot and a number.
-    pub async fn health(self: &Arc<Self>) -> ClusterHealth {
+    ///
+    /// Stale-while-revalidate (owner ruling 2026-08-25): a known reading —
+    /// however stale — is served instantly WITH its sample time, and a stale
+    /// one triggers the refresh BEHIND the response instead of in front of
+    /// it. Before this, one dead cluster's probe (2s timeout, plus the
+    /// self-heal's second attempt) held every healthy cluster's status
+    /// hostage for ~4s on every sidebar poll. Only the first request after
+    /// boot, when nothing is known yet, still waits for a probe — "no
+    /// answer yet" is the one thing we refuse to fabricate. Refresh stays
+    /// demand-driven: nothing polls a cluster nobody is asking about.
+    pub async fn health(self: &Arc<Self>) -> (ClusterHealth, i64) {
+        if let Some((health, as_of)) = self.health_snapshot.any_with_ts() {
+            if crate::util::now_ms() - as_of >= HEALTH_TTL_MS {
+                self.refresh_health_in_background();
+            }
+            return (health, as_of);
+        }
         let this = self.clone();
         // Shared across tabs: the nav polls every cluster every 10s from every
         // open tab, and the answer is identical for all of them.
@@ -316,7 +332,7 @@ impl ClusterHandle {
             )
         })
         .await;
-        match res {
+        let health = match res {
             Ok(Ok(health)) => health,
             Ok(Err(e)) => ClusterHealth {
                 status: HealthStatus::Unreachable,
@@ -328,7 +344,34 @@ impl ClusterHandle {
                 broker_count: None,
                 error: Some(e.to_string()),
             },
-        }
+        };
+        // The cache stamped the probe when it stored it; a probe that never
+        // reached the cache (the error arms above) is stamped as of now.
+        let as_of = self
+            .health_snapshot
+            .any_with_ts()
+            .map(|(_, at)| at)
+            .unwrap_or_else(crate::util::now_ms);
+        (health, as_of)
+    }
+
+    /// One background probe, deduplicated by the same single-flight the
+    /// inline path uses: however many stale readers pile up in one poll
+    /// cycle, the brokers see one DescribeCluster.
+    fn refresh_health_in_background(self: &Arc<Self>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                snapshot::cached_or_refresh(
+                    &this.health_snapshot,
+                    &this.snapshot_flight,
+                    "health",
+                    HEALTH_TTL_MS,
+                    || Ok(this.health_blocking()),
+                )
+            })
+            .await;
+        });
     }
 
     /// Infallible by design: "unreachable" IS the answer, and the snapshot
@@ -532,6 +575,38 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         // a probe already in flight => try_recover declines immediately
         assert_eq!(handle.try_recover(), None);
+    }
+
+    /// Owner ruling 2026-08-25: `/api/clusters` must never block behind a
+    /// probe when it already knows an answer — a dead cluster's 4s probe was
+    /// holding every healthy cluster's status hostage. A cached reading,
+    /// however stale, is served instantly WITH its own age (`as_of`); the
+    /// refresh happens behind the response, not in front of it.
+    #[tokio::test]
+    async fn stale_health_snapshot_answers_instantly_and_carries_its_age() {
+        let handle =
+            Arc::new(ClusterHandle::connect(base_with_bootstrap("127.0.0.1:1")).expect("lazy"));
+        let seeded = ClusterHealth {
+            status: HealthStatus::Healthy,
+            broker_count: Some(3),
+            error: None,
+        };
+        let seeded_at = crate::util::now_ms() - 60_000; // long stale
+        handle.health_snapshot.put(seeded.clone(), seeded_at);
+
+        let t0 = std::time::Instant::now();
+        let (health, as_of) = handle.health().await;
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "a cached reading must be served without waiting for a probe: took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(health.status, HealthStatus::Healthy);
+        assert_eq!(health.broker_count, Some(3));
+        assert_eq!(
+            as_of, seeded_at,
+            "the reading states its own sample time, never a fresher one"
+        );
     }
 
     #[test]

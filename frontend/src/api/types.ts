@@ -3,6 +3,8 @@ export interface ClusterHealth {
   status: 'healthy' | 'unreachable'
   broker_count: number | null
   error: string | null
+  // When this reading was sampled — the backend may serve it from cache.
+  as_of?: number
 }
 export interface ClustersResponse {
   clusters: ClusterHealth[]

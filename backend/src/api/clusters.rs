@@ -12,12 +12,15 @@ pub async fn list(State(state): State<AppState>) -> Json<Value> {
     let clusters: Vec<Value> = handles
         .iter()
         .zip(healths)
-        .map(|(h, health)| {
+        .map(|(h, (health, as_of))| {
             json!({
                 "name": h.name,
                 "status": health.status,
                 "broker_count": health.broker_count,
                 "error": health.error,
+                // The reading may be served from cache (stale-while-
+                // revalidate) — it states its own sample time.
+                "as_of": as_of,
             })
         })
         .collect();

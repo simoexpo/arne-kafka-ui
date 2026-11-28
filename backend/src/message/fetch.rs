@@ -227,6 +227,7 @@ pub fn fetch_ranges_blocking(
 pub struct FetchSession {
     consumer: BaseConsumer,
     cluster: String,
+    topic: String,
 }
 
 impl FetchSession {
@@ -246,6 +247,7 @@ impl FetchSession {
         Ok(Self {
             consumer,
             cluster: cfg.name.clone(),
+            topic: topic.to_string(),
         })
     }
 
@@ -404,6 +406,71 @@ pub async fn to_one_message_out(r: RawRecord, sr: Option<&SchemaRegistry>) -> Me
             })
             .collect(),
     }
+}
+
+/// Warm sessions between pages (prefetch ruling 2026-08-25, option 1): a
+/// reader scrolling back issues page after page against the same topic, and
+/// each used to pay the consumer's connection setup again. A finished page
+/// checks its session in here; the next page for the same (cluster, topic)
+/// checks it out instead of minting. Strictly bounded, strictly demand-
+/// driven: one pooled session per (cluster, topic), held at most
+/// `POOL_TTL` beyond its last use — the expiry task below actively drops
+/// it, so an abandoned tab leaves no idle consumer doing periodic metadata
+/// refreshes against brokers nobody is looking at.
+const POOL_TTL: Duration = Duration::from_secs(30);
+
+struct PooledSession {
+    session: FetchSession,
+    generation: u64,
+}
+
+static FETCH_POOL: OnceLock<Mutex<HashMap<(String, String), PooledSession>>> = OnceLock::new();
+static POOL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn pool() -> &'static Mutex<HashMap<(String, String), PooledSession>> {
+    FETCH_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A session for one page: the pooled one when a recent page warmed it,
+/// a fresh mint otherwise.
+pub fn checkout_session(cfg: &ClusterConfig, topic: &str) -> Result<FetchSession, ApiError> {
+    let key = (cfg.name.clone(), topic.to_string());
+    if let Some(pooled) = pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key)
+    {
+        return Ok(pooled.session);
+    }
+    FetchSession::new(cfg, topic)
+}
+
+/// Returns a page's session to the pool for the next page to reuse. Only a
+/// page that ended NORMALLY should check in — a session that saw an error
+/// is dropped by simply not calling this. The assignment is cleared first
+/// so a pooled session fetches nothing while it waits.
+pub fn checkin_session(session: FetchSession) {
+    let _ = session.consumer.unassign();
+    let key = (session.cluster.clone(), session.topic.clone());
+    let generation = POOL_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    pool().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        key.clone(),
+        PooledSession {
+            session,
+            generation,
+        },
+    );
+    // Active expiry — lazy eviction would let the last session of a closed
+    // tab live forever, holding connections and refreshing metadata for
+    // nobody. The generation guard keeps an expiry from reaping a NEWER
+    // session that reused the key after this one was checked out.
+    tokio::spawn(async move {
+        tokio::time::sleep(POOL_TTL).await;
+        let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.get(&key).is_some_and(|p| p.generation == generation) {
+            guard.remove(&key);
+        }
+    });
 }
 
 #[cfg(test)]

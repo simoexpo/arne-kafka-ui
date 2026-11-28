@@ -81,7 +81,10 @@ export function Sidebar({ cluster, clusters, active, error, version }: {
       <div className="mt-auto">
         <div className="mb-1 text-xs text-zinc-500">cluster</div>
         <div className="flex items-center gap-2 text-sm font-medium">
-          <HealthDot status={clusters.find((c) => c.name === cluster)?.status} />
+          <HealthDot
+            status={clusters.find((c) => c.name === cluster)?.status}
+            asOf={clusters.find((c) => c.name === cluster)?.as_of}
+          />
           {cluster}
         </div>
         <div className="mt-2 flex flex-col gap-1">
@@ -97,7 +100,7 @@ export function Sidebar({ cluster, clusters, active, error, version }: {
                 params={{ cluster: c.name }}
                 className="flex items-center gap-2 rounded px-1 py-0.5 text-sm text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900"
               >
-                <HealthDot status={c.status} />
+                <HealthDot status={c.status} asOf={c.as_of} />
                 {c.name}
               </Link>
             ))}
@@ -153,9 +156,18 @@ function ClustersFailure({ error }: { error: unknown }) {
   )
 }
 
-function HealthDot({ status }: { status?: ClusterHealth['status'] }) {
+function HealthDot({ status, asOf }: { status?: ClusterHealth['status']; asOf?: number }) {
   const color = status === 'healthy' ? 'bg-emerald-500' : status === 'unreachable' ? 'bg-red-500' : 'bg-zinc-400'
-  return <span title={status ?? 'unknown'} className={`inline-block h-2 w-2 rounded-full ${color}`} />
+  // The reading may be served from the backend's cache — its tooltip states
+  // when it was sampled instead of implying it is from this instant.
+  const sampled = asOf != null ? ` — sampled ${new Date(asOf).toISOString().slice(11, 19)}` : ''
+  return (
+    <span
+      data-testid="health-dot"
+      title={`${status ?? 'unknown'}${sampled}`}
+      className={`inline-block h-2 w-2 rounded-full ${color}`}
+    />
+  )
 }
 
 function SunIcon({ active }: { active: boolean }) {

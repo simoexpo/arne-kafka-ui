@@ -589,7 +589,7 @@ pub fn run_page(
         let session = {
             let cfg = handle.config.clone();
             let topic = topic.clone();
-            tokio::task::spawn_blocking(move || fetch::FetchSession::new(&cfg, &topic))
+            tokio::task::spawn_blocking(move || fetch::checkout_session(&cfg, &topic))
                 .await
                 .unwrap_or_else(|join_err| Err(ApiError::task_join(join_err)))
         };
@@ -746,6 +746,9 @@ pub fn run_page(
             )
         };
         let _ = tx.send(TimelineEvent::PageEnd { cursor, exhausted }).await;
+        // A page that ran to its end leaves a healthy, warm session for the
+        // reader's next page; error paths above simply drop theirs.
+        fetch::checkin_session(session);
     });
 
     (rx, cancel)

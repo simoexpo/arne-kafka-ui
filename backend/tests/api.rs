@@ -23,10 +23,72 @@ async fn clusters_endpoint_reports_health_per_cluster() {
     assert_eq!(clusters[1]["name"], "dead");
     assert_eq!(clusters[1]["status"], "unreachable");
     assert!(clusters[1]["error"].is_string());
+    // Every reading states when it was sampled (owner ruling 2026-08-25:
+    // the endpoint may serve a cached reading, so its age must be visible).
+    assert!(clusters[0]["as_of"].as_i64().unwrap() > 0);
+    assert!(clusters[1]["as_of"].as_i64().unwrap() > 0);
     // The build identifies itself with `git describe` output baked in at build
     // time. A build that was not given one (this test binary, a bare `cargo
     // run`) says null — never an invented version.
     assert!(body["version"].is_null());
+}
+
+/// Stale-while-revalidate, end to end: a stale cached reading is served
+/// instantly (with its own age), and the background refresh has landed by a
+/// later poll — the sidebar's next tick sees the truth without any request
+/// ever having waited on a probe.
+#[tokio::test]
+async fn clusters_endpoint_serves_stale_instantly_and_refreshes_behind_it() {
+    use arne::cluster::{ClusterHealth, HealthStatus};
+
+    let bootstrap = start_kafka().await;
+    let state = state_for(&bootstrap, vec![]);
+    // Seed a long-stale WRONG reading on a healthy cluster: the endpoint
+    // must serve it as-is (honestly aged), not block to correct it inline.
+    let handle = state.registry.get("test").unwrap();
+    let seeded_at = 1_000_000; // absurdly old
+    handle.health_snapshot.put(
+        ClusterHealth {
+            status: HealthStatus::Unreachable,
+            broker_count: None,
+            error: Some("seeded".into()),
+        },
+        seeded_at,
+    );
+
+    let app1 = app(state.clone());
+    let t0 = std::time::Instant::now();
+    let (status, body) = get_json(app1, "/api/clusters").await;
+    assert_eq!(status, 200);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(500),
+        "stale reading must be served without probing inline: took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(
+        body["clusters"][0]["status"], "unreachable",
+        "the stale reading, served as-is"
+    );
+    assert_eq!(
+        body["clusters"][0]["as_of"].as_i64().unwrap(),
+        seeded_at,
+        "aged honestly"
+    );
+
+    // The background refresh corrects it — visible to a later poll.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (_, body) = get_json(app(state.clone()), "/api/clusters").await;
+        if body["clusters"][0]["status"] == "healthy" {
+            assert!(body["clusters"][0]["as_of"].as_i64().unwrap() > seeded_at);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background refresh never landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// Two unreachable clusters: sequential health checks cost ~2x HEALTH_TIMEOUT,
@@ -3187,6 +3249,69 @@ async fn timeline_page_reuses_one_consumer_across_chunks() {
     );
 }
 
+/// Prefetch ruling 2026-08-25 (option 1): consecutive pages of the same
+/// topic — every scroll-back — share one warm fetch session instead of
+/// paying connection/TLS/SASL setup per page. Round trips still happen per
+/// page; consumer builds don't.
+#[tokio::test]
+async fn consecutive_timeline_pages_share_a_warm_fetch_session() {
+    use arne::message::fetch::consumer_mint_count;
+    use futures_util::StreamExt;
+
+    let bootstrap = start_kafka().await;
+    let topic = "tl-warm-session-topic";
+    create_topic(&bootstrap, topic, 1).await;
+    let records: Vec<(String, String, i64)> = (0..300i64)
+        .map(|i| (format!("k{i}"), format!("v-{i}"), 8_000 + i))
+        .collect();
+    produce_at_many(&bootstrap, topic, 0, &records).await;
+
+    let state = state_for(&bootstrap, vec![]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+
+    async fn read_page(url: String) -> String {
+        let res = reqwest::get(url).await.unwrap();
+        assert_eq!(res.status(), 200);
+        let mut stream = res.bytes_stream();
+        let mut body = String::new();
+        while let Some(chunk) = stream.next().await {
+            body.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+        }
+        body
+    }
+
+    let mints_before = consumer_mint_count(topic);
+    let first = read_page(format!(
+        "http://{addr}/api/clusters/test/topics/{topic}/timeline?direction=back&limit=100&anchor=latest"
+    ))
+    .await;
+    let cursor = first
+        .lines()
+        .skip_while(|l| *l != "event: page_end")
+        .find(|l| l.starts_with("data:"))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(&l[5..]).ok())
+        .and_then(|d| d["cursor"].as_str().map(str::to_string))
+        .expect("first page must yield a resume cursor");
+
+    let encoded = urlencoding::encode(&cursor);
+    let second = read_page(format!(
+        "http://{addr}/api/clusters/test/topics/{topic}/timeline?direction=back&limit=100&cursor={encoded}"
+    ))
+    .await;
+    assert!(
+        second.contains("event: page_end"),
+        "second page must complete"
+    );
+
+    let mints = consumer_mint_count(topic) - mints_before;
+    assert_eq!(
+        mints, 1,
+        "two consecutive pages must share one warm session, got {mints} consumer builds"
+    );
+}
+
 /// The fetch loop narrates a chunk while it is still on the wire: the
 /// `on_fetched` hook gets the CUMULATIVE record count after every delivered
 /// record — that live count is what lets the timeline report progress
@@ -3385,7 +3510,7 @@ async fn health_self_heals_a_stale_client() {
     // healed for real: subsequent probes stay healthy, and the public
     // (snapshot-backed) entry point agrees
     assert_eq!(handle.health_blocking().status, HealthStatus::Healthy);
-    assert_eq!(handle.health().await.status, HealthStatus::Healthy);
+    assert_eq!(handle.health().await.0.status, HealthStatus::Healthy);
 }
 
 #[tokio::test]

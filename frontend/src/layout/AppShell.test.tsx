@@ -27,6 +27,20 @@ describe('Sidebar', () => {
     expect(screen.getByRole('link', { name: /topics/i })).toHaveAttribute('data-status', 'active')
   })
 
+  it('a health dot states when its reading was sampled — the backend may serve it from cache', async () => {
+    const sampled = [
+      { name: 'prod', status: 'healthy', broker_count: 3, error: null, as_of: Date.UTC(2026, 7, 25, 10, 30, 5) } as const,
+      { name: 'other', status: 'healthy', broker_count: 1, error: null, as_of: Date.UTC(2026, 7, 25, 10, 30, 7) } as const,
+    ]
+    await renderWithRouter(<Sidebar cluster="prod" clusters={sampled} active="topics" />, {
+      initialPath: '/c/prod/topics',
+    })
+    const titles = screen
+      .getAllByTestId('health-dot')
+      .map((d) => d.getAttribute('title'))
+    expect(titles.some((t) => /healthy — sampled \d{2}:\d{2}:\d{2}/.test(t ?? ''))).toBe(true)
+  })
+
   it('lists the other clusters alphabetically, whatever order the config declared', async () => {
     const unordered = [
       { name: 'zeta', status: 'healthy', broker_count: 1, error: null } as const,

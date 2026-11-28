@@ -50,6 +50,12 @@ impl<T: Clone> SnapshotCache<T> {
             .map(|(v, _)| v.clone())
     }
 
+    /// Whatever is cached together with WHEN it was cached — for callers
+    /// that serve stale readings and must state their age.
+    pub fn any_with_ts(&self) -> Option<(T, i64)> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn put(&self, value: T, now: i64) {
         *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some((value, now));
     }
