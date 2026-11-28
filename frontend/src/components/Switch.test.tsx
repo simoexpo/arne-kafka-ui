@@ -31,6 +31,21 @@ describe('Switch', () => {
     expect(onChange).toHaveBeenCalledTimes(1)
   })
 
+  it('explains itself through a question mark that is not part of the clickable label', async () => {
+    const onChange = vi.fn()
+    render(<Switch checked={false} label="show internal" hint="hidden: internal topics" onChange={onChange} />)
+    const hint = screen.getByTestId('hint')
+    expect(hint).toHaveAttribute('title', 'hidden: internal topics')
+    expect(hint.closest('label')).toBeNull()
+    await userEvent.click(hint)
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('shows no question mark when there is nothing to explain', () => {
+    render(<Switch checked={false} label="show all configs" onChange={vi.fn()} />)
+    expect(screen.queryByTestId('hint')).not.toBeInTheDocument()
+  })
+
   it('supports a separate accessible name via ariaLabel', () => {
     render(<Switch checked={false} label="show all configs" ariaLabel="show all configs" onChange={vi.fn()} />)
     expect(screen.getByRole('switch', { name: 'show all configs' })).toBeInTheDocument()

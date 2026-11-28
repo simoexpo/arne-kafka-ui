@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, screen, waitFor } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { renderWithRouter } from '../test/utils'
 import { GroupsView } from './GroupsPage'
@@ -192,7 +192,95 @@ describe('GroupsView', () => {
     await screen.findByText('partial')
     const cell = await screen.findByTestId('group-total-lag')
     expect(cell).toHaveTextContent('≥ 12.0k')
-    expect(cell).toHaveAttribute('title', expect.stringContaining('2'))
+    expect(cell).not.toHaveAttribute('title')
+    expect(within(cell.parentElement!).getByTestId('hint')).toHaveAttribute('title', expect.stringContaining('2 partition(s)'))
+  })
+
+  it('a complete lag total needs no question mark', async () => {
+    vi.mocked(client.getGroups).mockResolvedValue({
+      groups: [{ group_id: 'whole', state: 'Stable', protocol_type: 'consumer', member_count: 1, group_type: 'Classic' }],
+      as_of: Date.now(),
+    })
+    vi.mocked(client.getGroupLag).mockResolvedValue({
+      groups: [{ group_id: 'whole', total_lag: 7, unreadable_partitions: 0, member_count: null, error: null }],
+      as_of: Date.now(),
+    })
+    await renderWithRouter(<GroupsView cluster="prod" />)
+    expect(await screen.findByTestId('group-total-lag')).toHaveTextContent('7')
+    expect(screen.queryByTestId('hint')).not.toBeInTheDocument()
+  })
+
+  it('a dash for a group that committed nothing says why through a question mark', async () => {
+    vi.mocked(client.getGroups).mockResolvedValue({
+      groups: [{ group_id: 'fresh', state: 'Stable', protocol_type: 'consumer', member_count: 1, group_type: 'Classic' }],
+      as_of: Date.now(),
+    })
+    vi.mocked(client.getGroupLag).mockResolvedValue({
+      groups: [{ group_id: 'fresh', total_lag: null, unreadable_partitions: 0, member_count: null, error: null }],
+      as_of: Date.now(),
+    })
+    await renderWithRouter(<GroupsView cluster="prod" />)
+    const cell = await screen.findByTestId('group-total-lag')
+    expect(cell).toHaveTextContent('—')
+    expect(within(cell.parentElement!).getByTestId('hint')).toHaveAttribute('title', expect.stringContaining('not committed any offset'))
+  })
+
+  it('a dash for a failed lookup carries Kafka\'s error on its question mark', async () => {
+    vi.mocked(client.getGroups).mockResolvedValue({
+      groups: [{ group_id: 'broken', state: 'Stable', protocol_type: 'consumer', member_count: 1, group_type: 'Classic' }],
+      as_of: Date.now(),
+    })
+    vi.mocked(client.getGroupLag).mockResolvedValue({
+      groups: [{ group_id: 'broken', total_lag: null, unreadable_partitions: 0, member_count: null, error: 'Broker: Not coordinator' }],
+      as_of: Date.now(),
+    })
+    await renderWithRouter(<GroupsView cluster="prod" />)
+    const cell = await screen.findByTestId('group-total-lag')
+    expect(within(cell.parentElement!).getByTestId('hint')).toHaveAttribute(
+      'title',
+      "Kafka couldn't read this group's offsets — Broker: Not coordinator",
+    )
+  })
+
+  it('while the visible page is still being read, lag and an unknown member count pulse instead of showing a dash', async () => {
+    vi.mocked(client.getGroups).mockResolvedValue({
+      groups: [{ group_id: 'next', state: 'Stable', protocol_type: '', group_type: 'Consumer', member_count: null }],
+      as_of: Date.now(),
+    })
+    vi.mocked(client.getGroupLag).mockReturnValueOnce(new Promise(() => {}))
+    await renderWithRouter(<GroupsView cluster="prod" />)
+    await screen.findByText('next')
+    const row = screen.getByTestId('group-row')
+    expect(within(row).getAllByRole('status', { name: /reading/ })).toHaveLength(2)
+    expect(within(row).getByTestId('group-members')).not.toHaveTextContent('—')
+    expect(within(row).queryByTestId('group-total-lag')).not.toBeInTheDocument()
+    expect(within(row).queryByTestId('hint')).not.toBeInTheDocument()
+  })
+
+  it('a known member count never pulses, whatever the lag batch is doing', async () => {
+    vi.mocked(client.getGroups).mockResolvedValue({
+      groups: [{ group_id: 'old', state: 'Stable', protocol_type: 'consumer', group_type: 'Classic', member_count: 2 }],
+      as_of: Date.now(),
+    })
+    vi.mocked(client.getGroupLag).mockReturnValueOnce(new Promise(() => {}))
+    await renderWithRouter(<GroupsView cluster="prod" />)
+    await screen.findByText('old')
+    const members = screen.getByTestId('group-members')
+    expect(members).toHaveTextContent('2')
+    expect(within(members).queryByRole('status')).not.toBeInTheDocument()
+  })
+
+  it('a lag batch that failed leaves a dash with its question mark, never an endless pulse', async () => {
+    vi.mocked(client.getGroups).mockResolvedValue({
+      groups: [{ group_id: 'lost', state: 'Stable', protocol_type: 'consumer', member_count: 1, group_type: 'Classic' }],
+      as_of: Date.now(),
+    })
+    vi.mocked(client.getGroupLag).mockRejectedValue(new Error('boom'))
+    await renderWithRouter(<GroupsView cluster="prod" />)
+    const cell = await screen.findByTestId('group-total-lag')
+    expect(cell).toHaveTextContent('—')
+    expect(within(cell.parentElement!).getByTestId('hint')).toHaveAttribute('title', 'no lag reported for this group')
+    expect(screen.queryByRole('status', { name: /reading/ })).not.toBeInTheDocument()
   })
 
   // Owner ruling 2026-08-20: the list must agree with the coordinator. A
@@ -211,9 +299,10 @@ describe('GroupsView', () => {
     await screen.findByText('next')
     const rows = screen.getAllByTestId('group-row')
     expect(rows[0]).toHaveTextContent('Consumer')
-    const members = rows[0].querySelector('[data-testid="group-members"]')!
-    expect(members).toHaveTextContent('—')
-    expect(members).toHaveAttribute('title', expect.stringContaining('KIP-848'))
+    const members = within(rows[0]).getByTestId('group-members')
+    await waitFor(() => expect(members).toHaveTextContent('—'))
+    expect(members).not.toHaveAttribute('title')
+    expect(within(members).getByTestId('hint')).toHaveAttribute('title', expect.stringContaining('KIP-848'))
     expect(rows[1]).toHaveTextContent('Classic')
     expect(rows[1].querySelector('[data-testid="group-members"]')).toHaveTextContent('2')
   })

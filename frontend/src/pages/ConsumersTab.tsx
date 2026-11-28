@@ -5,6 +5,7 @@ import { Link } from '@tanstack/react-router'
 import { Panel } from '../components/Panel'
 import { StalenessChip } from '../components/StalenessChip'
 import { Sparkline } from '../components/Sparkline'
+import { Hint } from '../components/Hint'
 import { formatAgo } from '../lib/format'
 import { statedLag } from '../lib/lag'
 import type { TopicGroupLag } from '../api/types'
@@ -12,13 +13,10 @@ import type { TopicGroupLag } from '../api/types'
 function LagBound({ total, unreadable }: { total: number; unreadable: number }) {
   const { text, title } = statedLag(total, unreadable)
   return (
-    <span
-      data-testid="group-lag"
-      title={title}
-      className={`${total > 0 ? 'font-semibold' : 'text-zinc-400'} ${title ? 'cursor-help' : ''}`}
-    >
-      {text}
-    </span>
+    <>
+      <span data-testid="group-lag" className={total > 0 ? 'font-semibold' : 'text-zinc-400'}>{text}</span>
+      {title && <Hint text={title} />}
+    </>
   )
 }
 
@@ -111,16 +109,13 @@ function GroupRow({ cluster, group }: { cluster: string; group: TopicGroupLag })
     >
       <summary className="flex cursor-pointer items-center gap-3 text-sm">
         <span className="font-mono font-medium">{group.group_id}</span>
-        {/* The row's own click expands it (kept); this link is the way OUT to
-            the group's page. Link preventDefaults the click for SPA
-            navigation, which also cancels the summary's toggle — the two
-            gestures stay independent. */}
         <Link
           to="/c/$cluster/consumers/$group"
           params={{ cluster, group: group.group_id }}
           aria-label={`open ${group.group_id}`}
-          title="open this group's page"
-          onClick={(e) => e.stopPropagation()}
+          title="open this group's page in a new tab"
+          target="_blank"
+          rel="noreferrer"
           className="text-blue-600 hover:underline dark:text-blue-400"
         >
           <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
@@ -131,19 +126,18 @@ function GroupRow({ cluster, group }: { cluster: string; group: TopicGroupLag })
         <span className="ml-auto">
           lag{' '}
           {group.total_lag === null ? (
-            <span
-              data-testid="group-lag"
-              className="cursor-help text-zinc-400"
-              title={
-                group.error
-                  ? `Kafka couldn't read this group's offsets — ${group.error}`
-                  : group.unreadable_partitions > 0
-                    ? `none of this group's ${group.unreadable_partitions} committed partition(s) on this topic could be read`
-                    : NO_COMMIT_TITLE
-              }
-            >
-              —
-            </span>
+            <>
+              <span data-testid="group-lag" className="text-zinc-400">—</span>
+              <Hint
+                text={
+                  group.error
+                    ? `Kafka couldn't read this group's offsets — ${group.error}`
+                    : group.unreadable_partitions > 0
+                      ? `none of this group's ${group.unreadable_partitions} committed partition(s) on this topic could be read`
+                      : NO_COMMIT_TITLE
+                }
+              />
+            </>
           ) : (
             <LagBound total={group.total_lag} unreadable={group.unreadable_partitions} />
           )}

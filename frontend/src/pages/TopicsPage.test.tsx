@@ -132,7 +132,9 @@ describe('TopicsView', () => {
     vi.mocked(client.getTopics).mockResolvedValue(topics)
     await renderWithRouter(<TopicsView cluster="prod" />)
     await screen.findByText('orders')
-    expect(screen.getByRole('switch', { name: /internal/i }).closest('label')).toHaveAttribute(
+    const label = screen.getByRole('switch', { name: /internal/i }).closest('label')!
+    expect(label).not.toHaveAttribute('title')
+    expect(within(label.parentElement!).getByTestId('hint')).toHaveAttribute(
       'title',
       "hidden: Kafka's own __ topics, the schema registry's _schemas, and Kafka Streams changelog, repartition and join topics (best effort: only those its naming or application group proves)",
     )
@@ -146,11 +148,16 @@ describe('TopicsView', () => {
     expect(label?.className).toMatch(/\bw-fit\b/)
   })
 
-  it('RF column header explains replication factor via a tooltip', async () => {
+  it('the RF and ISR column headers each explain themselves through a question mark', async () => {
     vi.mocked(client.getTopics).mockResolvedValue(topics)
     await renderWithRouter(<TopicsView cluster="prod" />)
     await screen.findByText('orders')
-    expect(screen.getByText('RF')).toHaveAttribute('title', 'replication factor')
+    const rf = screen.getByRole('columnheader', { name: /^RF/ })
+    expect(rf).not.toHaveAttribute('title')
+    expect(within(rf).getByTestId('hint')).toHaveAttribute('title', 'replication factor')
+    const isr = screen.getByRole('columnheader', { name: /^ISR/ })
+    expect(within(isr).getByTestId('hint')).toHaveAttribute('title', 'in-sync replicas (worst partition)')
+    expect(document.querySelector('abbr')).toBeNull()
   })
 
   it('a failed background refresh keeps the topic list visible with a compact error banner', async () => {

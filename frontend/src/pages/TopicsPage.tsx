@@ -8,6 +8,7 @@ import { FilterInput } from '../components/FilterInput'
 import { Panel } from '../components/Panel'
 import { StalenessChip } from '../components/StalenessChip'
 import { Switch } from '../components/Switch'
+import { Hint } from '../components/Hint'
 import { matchesEveryTerm } from '../lib/nameMatch'
 
 /// FE windowing over the single topics response: no broker or API cost, only
@@ -52,7 +53,7 @@ export function TopicsView({ cluster }: { cluster: string }) {
         <Switch
           checked={showInternal}
           label="show internal"
-          title="hidden: Kafka's own __ topics, the schema registry's _schemas, and Kafka Streams changelog, repartition and join topics (best effort: only those its naming or application group proves)"
+          hint="hidden: Kafka's own __ topics, the schema registry's _schemas, and Kafka Streams changelog, repartition and join topics (best effort: only those its naming or application group proves)"
           onChange={() => {
             setShowInternal((v) => !v)
             window.reset()
@@ -71,8 +72,8 @@ export function TopicsView({ cluster }: { cluster: string }) {
           <thead className="text-xs text-zinc-500">
             <tr>
               <th className="py-1">name</th><th>partitions</th>
-              <th><abbr title="replication factor" className="cursor-help underline decoration-dotted">RF</abbr></th>
-              <th><abbr title="in-sync replicas (worst partition)" className="cursor-help underline decoration-dotted">ISR</abbr></th>
+              <th>RF<Hint text="replication factor" /></th>
+              <th>ISR<Hint text="in-sync replicas (worst partition)" /></th>
             </tr>
           </thead>
           <tbody>

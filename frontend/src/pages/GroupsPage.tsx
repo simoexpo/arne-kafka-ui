@@ -7,6 +7,7 @@ import { CopyButton } from '../components/CopyButton'
 import { FilterInput } from '../components/FilterInput'
 import { Panel } from '../components/Panel'
 import { StalenessChip } from '../components/StalenessChip'
+import { Hint } from '../components/Hint'
 import { statedLag } from '../lib/lag'
 import { useListWindow } from '../lib/listWindow'
 import { matchesEveryTerm } from '../lib/nameMatch'
@@ -94,7 +95,7 @@ export function GroupsView({ cluster }: { cluster: string }) {
                 </td>
                 <td>{g.state}</td>
                 <td className="text-zinc-500">{protocolLabel(g)}</td>
-                <MemberCount count={g.member_count ?? lagOf(g.group_id)?.member_count ?? null} />
+                <MemberCount count={g.member_count ?? lagOf(g.group_id)?.member_count ?? null} pending={lag.isPending} />
                 <td>
                   <TotalLag entry={lagOf(g.group_id)} pending={lag.isPending} />
                 </td>
@@ -116,52 +117,57 @@ function protocolLabel(g: { group_type: string; protocol_type: string }): string
   return g.group_type && g.group_type !== 'Unknown' ? g.group_type : g.protocol_type
 }
 
+function Reading({ what }: { what: string }) {
+  return (
+    <span
+      role="status"
+      aria-label={`reading ${what}`}
+      className="inline-block h-3 w-10 animate-pulse rounded bg-zinc-200 align-middle dark:bg-zinc-800"
+    />
+  )
+}
+
 /// A count the cluster-wide list could not take comes from the visible page's
 /// batch instead. Until it arrives it is stated as unknown, never as zero: the
 /// classic describe reports no members for a KIP-848 group however many it has.
-function MemberCount({ count }: { count: number | null }) {
+function MemberCount({ count, pending }: { count: number | null; pending: boolean }) {
   if (count != null) return <td data-testid="group-members">{count}</td>
+  if (pending) return <td data-testid="group-members"><Reading what="this group's members" /></td>
   return (
-    <td
-      data-testid="group-members"
-      className="cursor-help text-zinc-400"
-      title="a KIP-848 group's members cannot be counted from this view — open the group to see them"
-    >
+    <td data-testid="group-members" className="text-zinc-400">
       —
+      <Hint text="a KIP-848 group's members cannot be counted from this view — open the group to see them" />
     </td>
   )
 }
 
 /// Lag for one row. A dash is not zero: it means the group has committed
-/// nothing anywhere (no position to be behind), its lookup failed, or we have
-/// not asked yet — and the title says which.
+/// nothing anywhere (no position to be behind) or its lookup failed, and the
+/// hint says which.
 function TotalLag({ entry, pending }: { entry?: GroupLagEntry; pending: boolean }) {
+  if (!entry && pending) return <Reading what="this group's offsets" />
   if (entry?.total_lag != null) {
     const { text, title } = statedLag(entry.total_lag, entry.unreadable_partitions)
     return (
-      <span
-        data-testid="group-total-lag"
-        title={title}
-        className={`${entry.total_lag > 0 ? 'font-semibold' : 'text-zinc-400'} ${title ? 'cursor-help' : ''}`}
-      >
-        {text}
-      </span>
+      <>
+        <span data-testid="group-total-lag" className={entry.total_lag > 0 ? 'font-semibold' : 'text-zinc-400'}>{text}</span>
+        {title && <Hint text={title} />}
+      </>
     )
   }
-  const title = entry?.error
-    ? `Kafka couldn't read this group's offsets — ${entry.error}`
-    : entry && entry.unreadable_partitions > 0
-      ? `none of this group's ${entry.unreadable_partitions} committed partition(s) could be read`
-      : entry
-        ? 'this group has not committed any offset, so it has no position to be behind'
-        : pending
-          ? "reading this group's offsets…"
-          : 'no lag reported for this group'
   return (
-    <span data-testid="group-total-lag" className="cursor-help text-zinc-400" title={title}>
-      —
-    </span>
+    <>
+      <span data-testid="group-total-lag" className="text-zinc-400">—</span>
+      <Hint text={whyNoLag(entry)} />
+    </>
   )
+}
+
+function whyNoLag(entry?: GroupLagEntry): string {
+  if (!entry) return 'no lag reported for this group'
+  if (entry.error) return `Kafka couldn't read this group's offsets — ${entry.error}`
+  if (entry.unreadable_partitions > 0) return `none of this group's ${entry.unreadable_partitions} committed partition(s) could be read`
+  return 'this group has not committed any offset, so it has no position to be behind'
 }
 
 export function GroupsPage() {

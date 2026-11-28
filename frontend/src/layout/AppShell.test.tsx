@@ -77,6 +77,7 @@ describe('Sidebar', () => {
     // as-is — no reformatting, no invented prefix
     expect(sha).toHaveTextContent('730bfd6')
     expect(sha).toHaveAttribute('href', 'https://github.com/simoexpo/arne-kafka-ui/commit/730bfd6')
+    expect(sha).not.toHaveAttribute('title')
   })
 
   it('links to the repository from the corner, build identity or not', async () => {

@@ -158,7 +158,6 @@ export function JumpControl({ onJump, partitionIds = [] }: { onJump: (target: Ju
             <span
               data-testid="jump-timestamp-preview"
               className="text-xs text-zinc-500 dark:text-zinc-400"
-              title="The absolute instant this will jump to, in the same zone the rows/header are currently showing."
             >
               {formatTimestamp(tsMs, timeDisplayMode)}
             </span>

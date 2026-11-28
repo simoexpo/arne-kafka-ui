@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { screen } from '@testing-library/react'
+import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { renderWithRouter } from '../test/utils'
 import { ConsumersTab } from './ConsumersTab'
@@ -25,7 +25,7 @@ describe('ConsumersTab', () => {
   // Owner ruling 2026-08-22: clicking a row expands it (kept), so the way to
   // the group's own page is a separate link on the row — one that must NOT
   // also toggle the expansion.
-  it('links to the group page without toggling the row expansion', async () => {
+  it('opens the group page in a new tab, leaving this page and the row expansion as they were', async () => {
     const user = userEvent.setup()
     vi.mocked(client.getThroughput).mockResolvedValue({ topic: 'orders', samples: [], as_of: null })
     vi.mocked(client.getTopicConsumers).mockResolvedValue({
@@ -39,10 +39,14 @@ describe('ConsumersTab', () => {
     })
     const { router } = await renderWithRouter(<ConsumersTab cluster="prod" topic="orders" />)
     await screen.findByText('billing')
+    const here = router.state.location.pathname
     const link = screen.getByRole('link', { name: /open billing/i })
     expect(link).toHaveAttribute('href', '/c/prod/consumers/billing')
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noreferrer')
+    expect(link).toHaveAttribute('title', "open this group's page in a new tab")
     await user.click(link)
-    expect(router.state.location.pathname).toBe('/c/prod/consumers/billing')
+    expect(router.state.location.pathname).toBe(here)
     // the expansion did not open as a side effect of following the link
     expect(screen.queryByText('committed')).toBeNull()
   })
@@ -144,7 +148,8 @@ describe('ConsumersTab', () => {
     expect(await screen.findByText('billing')).toBeInTheDocument()
     const lag = screen.getByTestId('group-lag')
     expect(lag).toHaveTextContent('≥ 4.2k')
-    expect(lag).toHaveAttribute('title', expect.stringContaining('1'))
+    expect(lag).not.toHaveAttribute('title')
+    expect(within(lag.parentElement!).getByTestId('hint')).toHaveAttribute('title', expect.stringContaining('1 partition(s)'))
   })
 
   // consuming — where it reads is its own business until it commits — so it is
@@ -161,7 +166,8 @@ describe('ConsumersTab', () => {
     expect(await screen.findByText('fresh')).toBeInTheDocument()
     const lag = screen.getByTestId('group-lag')
     expect(lag).toHaveTextContent('—')
-    expect(lag).toHaveAttribute('title', expect.stringContaining("hasn't committed"))
+    expect(lag).not.toHaveAttribute('title')
+    expect(within(lag.parentElement!).getByTestId('hint')).toHaveAttribute('title', expect.stringContaining("hasn't committed"))
     expect(screen.queryByText('0')).not.toBeInTheDocument()
   })
 
@@ -178,7 +184,7 @@ describe('ConsumersTab', () => {
     })
     await renderWithRouter(<ConsumersTab cluster="prod" topic="orders" />)
     expect(await screen.findByText('billing')).toBeInTheDocument()
-    expect(screen.getByTestId('group-lag')).toHaveAttribute(
+    expect(within(screen.getByTestId('group-lag').parentElement!).getByTestId('hint')).toHaveAttribute(
       'title',
       "Kafka couldn't read this group's offsets — Broker: Not coordinator for group",
     )

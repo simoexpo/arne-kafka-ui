@@ -171,6 +171,7 @@ describe('JumpControl', () => {
       await user.click(screen.getByTestId('jump-timestamp'))
       await user.type(screen.getByTestId('jump-timestamp-input'), String(Date.UTC(2026, 7, 15, 18, 32, 10)))
       expect(screen.getByTestId('jump-timestamp-preview')).toHaveTextContent('2026-08-15 18:32:10.000 UTC')
+      expect(screen.getByTestId('jump-timestamp-preview')).not.toHaveAttribute('title')
     })
 
     // UTC/local display toggle (owner ruling 2026-08-15): the preview

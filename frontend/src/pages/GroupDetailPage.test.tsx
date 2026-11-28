@@ -156,7 +156,7 @@ describe('GroupDetailView', () => {
     const total = await screen.findByTestId('stat-total lag')
     expect(total).not.toHaveTextContent('0')
     expect(total).toHaveTextContent('—')
-    expect(total).toHaveAttribute('title', expect.stringContaining('committed'))
+    expect(within(total).getByTestId('hint')).toHaveAttribute('title', expect.stringContaining('committed'))
   })
 
   it('links each partition row back to its topic page', async () => {
@@ -197,6 +197,10 @@ describe('GroupDetailView', () => {
     const rows = await screen.findAllByTestId('partition-row')
     const owners = rows.map((r) => r.querySelector('[data-testid="partition-owner"]')?.textContent)
     expect(owners).toEqual(['worker-1', 'unassigned', 'unassigned'])
+    const [owned, orphan] = rows.map((r) => within(r).getByTestId('partition-owner'))
+    expect(within(owned).queryByTestId('hint')).not.toBeInTheDocument()
+    expect(orphan).not.toHaveAttribute('title')
+    expect(within(orphan).getByTestId('hint')).toHaveAttribute('title', expect.stringContaining('no live member'))
   })
 
   // More members than partitions: the standbys own nothing and the page says
@@ -212,7 +216,10 @@ describe('GroupDetailView', () => {
     await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
     const items = await screen.findAllByTestId('group-member')
     expect(items[0]).not.toHaveTextContent('idle')
+    expect(within(items[0]).queryByTestId('hint')).not.toBeInTheDocument()
     expect(items[1]).toHaveTextContent('idle')
+    expect(within(items[1]).getByText('idle')).not.toHaveAttribute('title')
+    expect(within(items[1]).getByTestId('hint')).toHaveAttribute('title', expect.stringContaining('holds no partition'))
   })
 
   // An undecodable blob is not an empty one: claiming "idle" or "unassigned"
@@ -229,6 +236,9 @@ describe('GroupDetailView', () => {
     const rows = screen.getAllByTestId('partition-row')
     const owners = rows.map((r) => r.querySelector('[data-testid="partition-owner"]')?.textContent)
     expect(owners).toEqual(['—', '—', '—'])
+    const unknown = within(rows[0]).getByTestId('partition-owner')
+    expect(unknown).not.toHaveAttribute('title')
+    expect(within(unknown).getByTestId('hint')).toHaveAttribute('title', expect.stringContaining('could not be decoded'))
   })
 
   // Auto layout handed the slack to the widest header and squeezed the
@@ -295,7 +305,7 @@ describe('GroupDetailView', () => {
     await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
     const total = await screen.findByTestId('stat-total lag')
     expect(total).toHaveTextContent('≥ 9')
-    expect(total).toHaveAttribute('title', expect.stringContaining('2'))
+    expect(within(total).getByTestId('hint')).toHaveAttribute('title', expect.stringContaining('2 partition(s)'))
     // the partitions it commits on include the ones we could not read
     expect(screen.getByTestId('stat-partitions')).toHaveTextContent('5')
   })

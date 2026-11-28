@@ -9,6 +9,7 @@ import { Panel } from '../components/Panel'
 import { Stat } from '../components/Stat'
 import { StalenessChip } from '../components/StalenessChip'
 import { AccessOps } from '../components/AccessOps'
+import { Hint } from '../components/Hint'
 import { assignorClass } from '../lib/assignor'
 import { statedLag } from '../lib/lag'
 
@@ -127,12 +128,10 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
                 <li key={m.member_id} data-testid="group-member">
                   {m.client_id} <span className="text-zinc-500">{m.client_host}</span>
                   {m.assigned?.length === 0 && (
-                    <span
-                      className="ml-1 text-xs text-amber-600 dark:text-amber-500"
-                      title="holds no partition: a standby, or more members than partitions"
-                    >
-                      idle
-                    </span>
+                    <>
+                      <span className="ml-1 text-xs text-amber-600 dark:text-amber-500">idle</span>
+                      <Hint text="holds no partition: a standby, or more members than partitions" />
+                    </>
                   )}
                 </li>
               ))}
@@ -212,20 +211,14 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
 function Owner({ client, partial }: { client?: string; partial: boolean }) {
   if (client) return <td data-testid="partition-owner">{client}</td>
   return partial ? (
-    <td
-      data-testid="partition-owner"
-      className="cursor-help text-zinc-400"
-      title="a member's assignment could not be decoded, so ownership of this partition is unknown"
-    >
+    <td data-testid="partition-owner" className="text-zinc-400">
       —
+      <Hint text="a member's assignment could not be decoded, so ownership of this partition is unknown" />
     </td>
   ) : (
-    <td
-      data-testid="partition-owner"
-      className="cursor-help text-amber-600 dark:text-amber-500"
-      title="no live member holds this partition, so nothing is consuming it"
-    >
+    <td data-testid="partition-owner" className="text-amber-600 dark:text-amber-500">
       unassigned
+      <Hint text="no live member holds this partition, so nothing is consuming it" />
     </td>
   )
 }
@@ -240,12 +233,12 @@ function TotalLagStat({ rows, unreadable }: { rows: { lag: number }[]; unreadabl
       <Stat
         label="total lag"
         value="—"
-        title="this group has not committed any offset, so it has no position to be behind"
+        hint="this group has not committed any offset, so it has no position to be behind"
       />
     )
   }
   const { text, title } = statedLag(rows.reduce((sum, p) => sum + p.lag, 0), unreadable)
-  return <Stat label="total lag" value={text} title={title} />
+  return <Stat label="total lag" value={text} hint={title} />
 }
 
 export function GroupDetailPage() {

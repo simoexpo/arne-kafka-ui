@@ -124,7 +124,6 @@ export function Sidebar({ cluster, clusters, active, error, version }: {
                 href={`${REPO_URL}/commit/${version}`}
                 target="_blank"
                 rel="noreferrer"
-                title="the commit this build was made from"
                 className="font-mono text-xs text-zinc-400 hover:underline dark:text-zinc-600"
               >
                 {version}
