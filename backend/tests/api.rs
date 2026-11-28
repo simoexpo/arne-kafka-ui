@@ -3166,36 +3166,36 @@ async fn timeline_scan_stops_on_client_disconnect() {
     );
 }
 
-/// Owner ruling 2026-08-25 (real-cluster slowness): one page pays the fetch
-/// consumer's connection/TLS/SASL setup ONCE, however many chunks its scan
-/// takes — over a WAN that setup is seconds per chunk, and it used to be
-/// paid per chunk. `fetch_call_count` (round trips) must still grow per
-/// chunk; `consumer_mint_count` (consumer builds) must grow by exactly one.
+/// Every fetch builds its own consumer — including chunk to chunk inside
+/// one page (owner ruling 2026-08-28). Sharing one saved a connection
+/// handshake per chunk, and cost correctness: re-assigning the same
+/// partitions at new offsets leaves the previous window's records and
+/// end-of-partition events queued, which let a window be reported fully
+/// scanned having delivered nothing — its real records then read as
+/// confirmed holes and never reached the reader. The handshake is the price
+/// of a view that cannot silently lose messages.
 #[tokio::test]
-async fn timeline_page_reuses_one_consumer_across_chunks() {
+async fn every_chunk_of_a_page_builds_its_own_consumer() {
     use arne::message::fetch::{consumer_mint_count, fetch_call_count};
     use futures_util::StreamExt;
-    use rdkafka::producer::{FutureProducer, FutureRecord};
 
     let bootstrap = start_kafka().await;
-    let topic = "tl-one-consumer-topic";
+    let topic = "tl-per-chunk-consumer";
     create_topic(&bootstrap, topic, 1).await;
-    // 12k records: at CHUNK_SPAN=5000 per chunk this filtered scan needs 3
-    // chunks (5000+5000+2000), so reuse vs re-mint is observable.
-    let producer: FutureProducer = rdkafka::ClientConfig::new()
+    let producer: rdkafka::producer::FutureProducer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", &bootstrap)
         .create()
         .unwrap();
-    for batch in (0..12_000i64).collect::<Vec<_>>().chunks(1000) {
+    // More records than one chunk can cover, so the scan genuinely takes
+    // several — which is what this test is about.
+    for batch in (0..6_000i64).collect::<Vec<_>>().chunks(1000) {
         let sends = batch.iter().map(|i| {
             let producer = producer.clone();
-            let key = format!("k{i}");
-            let value = format!("noise-{i}");
-            let ts = 6_000 + i;
+            let (key, value, ts) = (format!("k{i}"), format!("noise-{i}"), 6_000 + i);
             async move {
                 producer
                     .send(
-                        FutureRecord::to(topic)
+                        rdkafka::producer::FutureRecord::to(topic)
                             .key(&key)
                             .payload(&value)
                             .partition(0)
@@ -3209,9 +3209,9 @@ async fn timeline_page_reuses_one_consumer_across_chunks() {
         futures_util::future::join_all(sends).await;
     }
 
-    let mut state = state_for(&bootstrap, vec![]);
+    let mut state = state_for(&bootstrap, vec![cluster_cfg("perchunk", &bootstrap)]);
     state.limits = Arc::new(Limits {
-        timeline_scan_budget: 12_000,
+        timeline_scan_budget: 6_000,
         ..(*state.limits).clone()
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3221,12 +3221,11 @@ async fn timeline_page_reuses_one_consumer_across_chunks() {
     let calls_before = fetch_call_count(topic);
     let mints_before = consumer_mint_count(topic);
     let res = reqwest::get(format!(
-        "http://{addr}/api/clusters/test/topics/{topic}/timeline?direction=back&limit=100&anchor=latest&filter=contains&q=never-matches-anything"
+        "http://{addr}/api/clusters/perchunk/topics/{topic}/timeline?direction=back&limit=100&anchor=latest&filter=contains&q=never-matches-anything"
     ))
     .await
     .unwrap();
     assert_eq!(res.status(), 200);
-    // Drain the whole stream so the page truly ran to its end.
     let mut stream = res.bytes_stream();
     let mut body = String::new();
     while let Some(chunk) = stream.next().await {
@@ -3234,39 +3233,421 @@ async fn timeline_page_reuses_one_consumer_across_chunks() {
     }
     assert!(
         body.contains("event: page_end"),
-        "scan must complete: {body}"
+        "the scan must complete: {body}"
     );
 
     let calls = fetch_call_count(topic) - calls_before;
     let mints = consumer_mint_count(topic) - mints_before;
     assert!(
         calls >= 2,
-        "sanity: this page must take multiple chunks, got {calls} fetch calls"
+        "sanity: this scan must take several chunks, got {calls}"
     );
-    assert_eq!(
-        mints, 1,
-        "one page must build exactly one fetch consumer, got {mints} across {calls} chunks"
+    // At least one consumer per fetch: fewer would mean one was used twice,
+    // which is the reuse that silently skipped records. More is fine and
+    // expected — spares are built ahead of demand (see `take_consumer`).
+    assert!(
+        mints >= calls,
+        "a consumer must never serve two fetches: {mints} consumers for {calls} fetches"
     );
 }
 
-/// Prefetch ruling 2026-08-25 (option 1): consecutive pages of the same
-/// topic — every scroll-back — share one warm fetch session instead of
-/// paying connection/TLS/SASL setup per page. Round trips still happen per
-/// page; consumer builds don't.
+/// Scrolling back is the commonest thing a reader does, and every page used
+/// to pay three admin round trips before it could fetch anything: topic
+/// metadata, earliest offsets, latest offsets. A backward page resuming from
+/// a cursor needs only the earliest offsets — see
+/// `fetch::back_cursor_bounds_blocking` for why the other two say nothing it
+/// can use.
 #[tokio::test]
-async fn consecutive_timeline_pages_share_a_warm_fetch_session() {
+async fn a_backward_cursor_page_costs_one_admin_round_trip_not_three() {
+    let bootstrap = start_kafka().await;
+    let topic = "bc-cursor-cost";
+    create_topic(&bootstrap, topic, 2).await;
+    for p in 0..2i32 {
+        let recs: Vec<(String, String, i64)> = (0..20i64)
+            .map(|i| (format!("k{i}"), format!("v{i}"), 7_000 + i * 2 + p as i64))
+            .collect();
+        produce_at_many(&bootstrap, topic, p, &recs).await;
+    }
+    let state = state_with_call_stats(&bootstrap);
+
+    // The anchor page: it genuinely needs the head, so it pays for it.
+    let events = collect_sse(
+        app(state.clone()),
+        &format!("/api/clusters/test/topics/{topic}/timeline?direction=back&limit=5&anchor=latest"),
+        200,
+    )
+    .await;
+    let (_, end) = events
+        .iter()
+        .find(|(n, _)| n == "page_end")
+        .unwrap()
+        .clone();
+    let cursor = end["cursor"].as_str().expect("a resume cursor").to_string();
+
+    let before = broker_calls(&state).await;
+    let events = collect_sse(
+        app(state.clone()),
+        &format!(
+            "/api/clusters/test/topics/{topic}/timeline?direction=back&limit=5&cursor={}",
+            urlencoding::encode(&cursor)
+        ),
+        200,
+    )
+    .await;
+    assert_eq!(
+        events.iter().filter(|(n, _)| n == "match").count(),
+        5,
+        "the page still serves its rows"
+    );
+    let delta = calls_since(&state, &before).await;
+    assert_eq!(
+        delta.get("Metadata").copied().unwrap_or(0),
+        0,
+        "the cursor already names the partitions: {delta:?}"
+    );
+    assert_eq!(
+        delta.get("ListOffsets").copied().unwrap_or(0),
+        1,
+        "one call, for the low watermarks that bound the windows: {delta:?}"
+    );
+}
+
+/// THE guarantee, stated directly (owner ruling 2026-08-28: "we can't skip
+/// messages or duplicate them in the view"): walking a whole topic page by
+/// page must yield every message exactly once, newest-first, whatever the
+/// page size and however many chunks, sessions, leftovers and span
+/// adaptations happen underneath. This is the regression net for every
+/// performance change to the read path — it must pass before and after.
+#[tokio::test]
+async fn walking_a_whole_topic_page_by_page_yields_every_message_exactly_once() {
+    let bootstrap = start_kafka().await;
+    let topic = "tl-walk-topic";
+    create_topic(&bootstrap, topic, 3).await;
+    // 120 records round-robined across 3 partitions, timestamps strictly
+    // increasing with i, so the expected global order is exactly v119..v0.
+    const N: i64 = 120;
+    for p in 0..3i32 {
+        let recs: Vec<(String, String, i64)> = (0..N)
+            .filter(|i| (i % 3) as i32 == p)
+            .map(|i| (format!("k{i}"), format!("v{i}"), 1_000 + i * 10))
+            .collect();
+        produce_at_many(&bootstrap, topic, p, &recs).await;
+    }
+    let state = state_for(&bootstrap, vec![]);
+
+    // Page size 7: deliberately coprime with the record count, the partition
+    // count and the chunk span, so page boundaries land mid-partition.
+    let mut seen: Vec<String> = Vec::new();
+    let mut url =
+        format!("/api/clusters/test/topics/{topic}/timeline?direction=back&limit=7&anchor=latest");
+    let mut pages = 0;
+    // The suite hammers one broker from ~80 tests at once, and a fetch that
+    // returns nothing inside its deadline is a legitimate (retriable)
+    // outcome there. Retrying the same cursor is what a client does; what
+    // must NEVER vary is the data itself, which is what this test is for.
+    let mut transient_errors = 0;
+    loop {
+        let events = collect_sse(app(state.clone()), &url, 200).await;
+        if events.iter().any(|(n, _)| n == "app_error") {
+            transient_errors += 1;
+            assert!(
+                transient_errors <= 3,
+                "too many errors to call this a loaded broker: {:?}",
+                events.iter().find(|(n, _)| n == "app_error")
+            );
+            continue;
+        }
+        let rows: Vec<String> = events
+            .iter()
+            .filter(|(n, _)| n == "match")
+            .map(|(_, m)| m["value"]["text"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            rows.len() <= 7,
+            "a page must never exceed its limit: {}",
+            rows.len()
+        );
+        seen.extend(rows);
+        pages += 1;
+        assert!(pages < 60, "walk did not terminate");
+        let (_, end) = events
+            .iter()
+            .find(|(n, _)| n == "page_end")
+            .expect("every page ends")
+            .clone();
+        if end["exhausted"].as_bool().unwrap() {
+            assert!(
+                end["cursor"].is_null(),
+                "an exhausted page carries no cursor"
+            );
+            break;
+        }
+        let cursor = end["cursor"]
+            .as_str()
+            .expect("a non-exhausted page must resume")
+            .to_string();
+        url = format!(
+            "/api/clusters/test/topics/{topic}/timeline?direction=back&limit=7&cursor={}",
+            urlencoding::encode(&cursor)
+        );
+    }
+
+    let expected: Vec<String> = (0..N).rev().map(|i| format!("v{i}")).collect();
+    assert_eq!(
+        seen.len(),
+        expected.len(),
+        "every message exactly once: got {} of {} across {pages} pages",
+        seen.len(),
+        expected.len()
+    );
+    let unique: std::collections::HashSet<&String> = seen.iter().collect();
+    assert_eq!(unique.len(), seen.len(), "no duplicates in the walk");
+    assert_eq!(
+        seen, expected,
+        "no skips, no reordering across page boundaries"
+    );
+}
+
+/// The same guarantee for a FILTERED walk, which crosses chunk boundaries,
+/// span adaptations and leftover reuse: the matched set must be exactly the
+/// matching messages, each once, in order — never a match dropped because a
+/// chunk was retried, never one served twice from a leftover region.
+#[tokio::test]
+async fn a_filtered_walk_yields_every_matching_message_exactly_once() {
+    let bootstrap = start_kafka().await;
+    let topic = "tl-walk-filtered-topic";
+    create_topic(&bootstrap, topic, 2).await;
+    const N: i64 = 90;
+    for p in 0..2i32 {
+        let recs: Vec<(String, String, i64)> = (0..N)
+            .filter(|i| (i % 2) as i32 == p)
+            .map(|i| {
+                let tag = if i % 3 == 0 { "hit" } else { "miss" };
+                (format!("k{i}"), format!("v{i}-{tag}"), 2_000 + i * 10)
+            })
+            .collect();
+        produce_at_many(&bootstrap, topic, p, &recs).await;
+    }
+    let state = state_for(&bootstrap, vec![]);
+
+    let mut seen: Vec<String> = Vec::new();
+    let base = format!(
+        "/api/clusters/test/topics/{topic}/timeline?direction=back&limit=4&filter=value_contains&q=hit"
+    );
+    let mut url = format!("{base}&anchor=latest");
+    let mut pages = 0;
+    loop {
+        let events = collect_sse(app(state.clone()), &url, 200).await;
+        assert!(
+            !events.iter().any(|(n, _)| n == "app_error"),
+            "a filtered walk must not error: {:?}",
+            events.iter().find(|(n, _)| n == "app_error")
+        );
+        seen.extend(
+            events
+                .iter()
+                .filter(|(n, _)| n == "match")
+                .map(|(_, m)| m["value"]["text"].as_str().unwrap().to_string()),
+        );
+        pages += 1;
+        assert!(pages < 60, "filtered walk did not terminate");
+        let (_, end) = events
+            .iter()
+            .find(|(n, _)| n == "page_end")
+            .expect("every page ends")
+            .clone();
+        if end["exhausted"].as_bool().unwrap() {
+            break;
+        }
+        let cursor = end["cursor"].as_str().expect("resume cursor").to_string();
+        url = format!("{base}&cursor={}", urlencoding::encode(&cursor));
+    }
+
+    let expected: Vec<String> = (0..N)
+        .rev()
+        .filter(|i| i % 3 == 0)
+        .map(|i| format!("v{i}-hit"))
+        .collect();
+    let unique: std::collections::HashSet<&String> = seen.iter().collect();
+    assert_eq!(unique.len(), seen.len(), "no duplicate matches");
+    assert_eq!(seen, expected, "exactly the matching messages, in order");
+}
+
+/// The pathological case for a first chunk that no longer asks for the
+/// page's whole limit from every partition (owner ruling 2026-08-28): a WIDE
+/// topic whose newest records all sit in ONE partition, so the first chunk
+/// comes up short and the page must top itself up from the next chunk. The
+/// page must still be full, exact and in order — a short chunk is a
+/// performance detail, never a short page.
+#[tokio::test]
+async fn a_wide_topic_whose_newest_records_cluster_in_one_partition_still_pages_exactly() {
+    let bootstrap = start_kafka().await;
+    let topic = "tl-wide-skewed";
+    create_topic(&bootstrap, topic, 12).await;
+    // Older records spread thinly across partitions 1..12 …
+    for p in 1..12i32 {
+        let recs: Vec<(String, String, i64)> = (0..3i64)
+            .map(|i| {
+                let n = p as i64 * 3 + i;
+                (format!("old{n}"), format!("old-{n}"), 5_000 + n)
+            })
+            .collect();
+        produce_at_many(&bootstrap, topic, p, &recs).await;
+    }
+    // … and the 40 NEWEST records all in partition 0.
+    let newest: Vec<(String, String, i64)> = (0..40i64)
+        .map(|i| (format!("k{i}"), format!("new-{i}"), 9_000 + i))
+        .collect();
+    produce_at_many(&bootstrap, topic, 0, &newest).await;
+
+    let state = state_for(&bootstrap, vec![]);
+    let events = collect_sse(
+        app(state.clone()),
+        &format!(
+            "/api/clusters/test/topics/{topic}/timeline?direction=back&limit=25&anchor=latest"
+        ),
+        200,
+    )
+    .await;
+    let rows: Vec<String> = events
+        .iter()
+        .filter(|(n, _)| n == "match")
+        .map(|(_, m)| m["value"]["text"].as_str().unwrap().to_string())
+        .collect();
+    let expected: Vec<String> = (15..40i64).rev().map(|i| format!("new-{i}")).collect();
+    assert_eq!(rows.len(), 25, "a short chunk must never mean a short page");
+    assert_eq!(
+        rows, expected,
+        "the newest 25, in order, from the skewed partition"
+    );
+
+    // And the whole topic still walks exactly once through, in order.
+    let mut seen = rows.clone();
+    let mut url = {
+        let (_, end) = events
+            .iter()
+            .find(|(n, _)| n == "page_end")
+            .unwrap()
+            .clone();
+        let cursor = end["cursor"].as_str().expect("more to read").to_string();
+        format!(
+            "/api/clusters/test/topics/{topic}/timeline?direction=back&limit=25&cursor={}",
+            urlencoding::encode(&cursor)
+        )
+    };
+    for _ in 0..20 {
+        let events = collect_sse(app(state.clone()), &url, 200).await;
+        seen.extend(
+            events
+                .iter()
+                .filter(|(n, _)| n == "match")
+                .map(|(_, m)| m["value"]["text"].as_str().unwrap().to_string()),
+        );
+        let (_, end) = events
+            .iter()
+            .find(|(n, _)| n == "page_end")
+            .unwrap()
+            .clone();
+        if end["exhausted"].as_bool().unwrap() {
+            break;
+        }
+        url = format!(
+            "/api/clusters/test/topics/{topic}/timeline?direction=back&limit=25&cursor={}",
+            urlencoding::encode(end["cursor"].as_str().unwrap())
+        );
+    }
+    let mut all_expected: Vec<String> = (0..40i64).rev().map(|i| format!("new-{i}")).collect();
+    all_expected.extend((3..36i64).rev().map(|n| format!("old-{n}")));
+    let unique: std::collections::HashSet<&String> = seen.iter().collect();
+    assert_eq!(
+        unique.len(),
+        seen.len(),
+        "no duplicates across the skewed walk"
+    );
+    assert_eq!(
+        seen, all_expected,
+        "every record once, newest-first, across a skewed wide topic"
+    );
+}
+
+/// The hazard a cluster-wide warm session introduces, closed deliberately:
+/// one pooled consumer now serves EVERY topic in a cluster, so its carried
+/// state (the unshown records of the last page, its assignment, its learned
+/// span) must never bleed into another topic's view. Pages A, B, A: each
+/// must show exactly its own topic's records (owner ruling 2026-08-28).
+#[tokio::test]
+async fn a_session_reused_across_topics_never_serves_another_topics_records() {
+    let bootstrap = start_kafka().await;
+    for (topic, tag) in [("tl-cross-a", "alpha"), ("tl-cross-b", "bravo")] {
+        create_topic(&bootstrap, topic, 1).await;
+        let recs: Vec<(String, String, i64)> = (0..40i64)
+            .map(|i| (format!("k{i}"), format!("{tag}-{i}"), 3_000 + i * 10))
+            .collect();
+        produce_at_many(&bootstrap, topic, 0, &recs).await;
+    }
+    let state = state_for(&bootstrap, vec![]);
+
+    // limit 10 of 40 records: every page leaves unshown records behind,
+    // which is exactly the state that must not cross topics.
+    async fn page(state: &arne::state::AppState, topic: &str) -> Vec<String> {
+        let events = collect_sse(
+            app(state.clone()),
+            &format!(
+                "/api/clusters/test/topics/{topic}/timeline?direction=back&limit=10&anchor=latest"
+            ),
+            200,
+        )
+        .await;
+        events
+            .iter()
+            .filter(|(n, _)| n == "match")
+            .map(|(_, m)| m["value"]["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    let expect =
+        |tag: &str| -> Vec<String> { (30..40i64).rev().map(|i| format!("{tag}-{i}")).collect() };
+    assert_eq!(
+        page(&state, "tl-cross-a").await,
+        expect("alpha"),
+        "topic A, cold"
+    );
+    assert_eq!(
+        page(&state, "tl-cross-b").await,
+        expect("bravo"),
+        "topic B on A's warm session"
+    );
+    assert_eq!(
+        page(&state, "tl-cross-a").await,
+        expect("alpha"),
+        "back to A on B's warm session"
+    );
+}
+
+/// A page NEVER inherits another page's fetch consumer (owner ruling
+/// 2026-08-28, after this cost real data). Reusing one across pages meant
+/// re-assigning the same partitions at new offsets on a live consumer,
+/// which librdkafka treats as "still assigned": it kept the previous
+/// window's queued records and its end-of-partition events, so a window
+/// could be marked fully scanned having delivered nothing — and the engine
+/// then took its real records for confirmed holes and skipped them. What
+/// pages DO inherit is data: the records the previous page fetched and did
+/// not show (see `second_page_is_served_from_the_previous_pages_leftovers`),
+/// which costs no correctness because it is just memory.
+#[tokio::test]
+async fn a_page_always_builds_its_own_consumer_and_never_inherits_one() {
     use arne::message::fetch::consumer_mint_count;
     use futures_util::StreamExt;
 
     let bootstrap = start_kafka().await;
-    let topic = "tl-warm-session-topic";
+    let topic = "tl-fresh-consumer-topic";
     create_topic(&bootstrap, topic, 1).await;
-    let records: Vec<(String, String, i64)> = (0..300i64)
-        .map(|i| (format!("k{i}"), format!("v-{i}"), 8_000 + i))
+    let records: Vec<(String, String, i64)> = (0..60i64)
+        .map(|i| (format!("k{i}"), format!("v{i}"), 8_000 + i))
         .collect();
     produce_at_many(&bootstrap, topic, 0, &records).await;
 
-    let state = state_for(&bootstrap, vec![]);
+    let state = state_for(&bootstrap, vec![cluster_cfg("freshconsumer", &bootstrap)]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
@@ -3282,9 +3663,8 @@ async fn consecutive_timeline_pages_share_a_warm_fetch_session() {
         body
     }
 
-    let mints_before = consumer_mint_count(topic);
     let first = read_page(format!(
-        "http://{addr}/api/clusters/test/topics/{topic}/timeline?direction=back&limit=100&anchor=latest"
+        "http://{addr}/api/clusters/freshconsumer/topics/{topic}/timeline?direction=back&limit=20&anchor=latest"
     ))
     .await;
     let cursor = first
@@ -3293,22 +3673,101 @@ async fn consecutive_timeline_pages_share_a_warm_fetch_session() {
         .find(|l| l.starts_with("data:"))
         .and_then(|l| serde_json::from_str::<serde_json::Value>(&l[5..]).ok())
         .and_then(|d| d["cursor"].as_str().map(str::to_string))
-        .expect("first page must yield a resume cursor");
+        .expect("a resume cursor");
 
+    let before = consumer_mint_count(topic);
     let encoded = urlencoding::encode(&cursor);
     let second = read_page(format!(
-        "http://{addr}/api/clusters/test/topics/{topic}/timeline?direction=back&limit=100&cursor={encoded}"
+        "http://{addr}/api/clusters/freshconsumer/topics/{topic}/timeline?direction=back&limit=20&cursor={encoded}"
     ))
     .await;
-    assert!(
-        second.contains("event: page_end"),
-        "second page must complete"
-    );
-
-    let mints = consumer_mint_count(topic) - mints_before;
     assert_eq!(
-        mints, 1,
-        "two consecutive pages must share one warm session, got {mints} consumer builds"
+        second.matches("event: match").count(),
+        20,
+        "the second page is complete"
+    );
+    assert_eq!(
+        consumer_mint_count(topic) - before,
+        1,
+        "the second page must build its own consumer rather than inherit the first page's"
+    );
+}
+
+/// Prefetch ruling 2026-08-25 (leftover reuse): a page fetches up to
+/// `limit` records per partition but shows only `limit` across all of them;
+/// the residue is exactly what the next scroll page's windows begin with.
+/// Serving it from memory makes the second page cost ZERO broker fetches —
+/// the records were already paid for.
+#[tokio::test]
+async fn second_page_is_served_from_the_previous_pages_leftovers() {
+    use arne::message::fetch::fetch_call_count;
+    use futures_util::StreamExt;
+
+    let bootstrap = start_kafka().await;
+    let topic = "tl-leftover-topic";
+    create_topic(&bootstrap, topic, 2).await;
+    // Timestamps strictly alternate across partitions, so the merge takes
+    // evenly and each partition leaves ~half its fetched window behind.
+    for p in 0..2i32 {
+        let records: Vec<(String, String, i64)> = (0..200i64)
+            .map(|i| (format!("k{i}"), format!("v-{i}"), 10_000 + 2 * i + p as i64))
+            .collect();
+        produce_at_many(&bootstrap, topic, p, &records).await;
+    }
+
+    // Its own cluster name: the warm-session pool is keyed per cluster, and
+    // the suite reads many topics concurrently through cluster "test" —
+    // another topic's page would evict this one's carried records and make
+    // the assertion below depend on test scheduling.
+    let state = state_for(&bootstrap, vec![cluster_cfg("leftovers", &bootstrap)]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+
+    async fn read_page(url: String) -> (String, usize) {
+        let res = reqwest::get(url).await.unwrap();
+        assert_eq!(res.status(), 200);
+        let mut stream = res.bytes_stream();
+        let mut body = String::new();
+        while let Some(chunk) = stream.next().await {
+            body.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+        }
+        let matches = body.lines().filter(|l| *l == "event: match").count();
+        (body, matches)
+    }
+
+    let calls_before = fetch_call_count(topic);
+    let (first, first_matches) = read_page(format!(
+        "http://{addr}/api/clusters/leftovers/topics/{topic}/timeline?direction=back&limit=100&anchor=latest"
+    ))
+    .await;
+    assert_eq!(first_matches, 100);
+    let after_first = fetch_call_count(topic);
+    assert!(after_first > calls_before, "sanity: the first page fetched");
+
+    let cursor = first
+        .lines()
+        .skip_while(|l| *l != "event: page_end")
+        .find(|l| l.starts_with("data:"))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(&l[5..]).ok())
+        .and_then(|d| d["cursor"].as_str().map(str::to_string))
+        .expect("first page must yield a resume cursor");
+    let encoded = urlencoding::encode(&cursor);
+    // A page no larger than the residue the first page left behind: the
+    // zero-fetch claim holds exactly while every partition's leftover region
+    // still covers the rows being asked for. A LARGER page legitimately
+    // fetches again — when a partition's residue runs out, the chunk ends
+    // there rather than ordering records it no longer holds (see
+    // `drained_to_partition_edge`).
+    let (_, second_matches) = read_page(format!(
+        "http://{addr}/api/clusters/leftovers/topics/{topic}/timeline?direction=back&limit=40&cursor={encoded}"
+    ))
+    .await;
+    assert_eq!(second_matches, 40, "the second page is complete");
+    assert_eq!(
+        fetch_call_count(topic),
+        after_first,
+        "the second page must be served from the first page's leftovers — zero broker fetches"
     );
 }
 
@@ -3345,6 +3804,7 @@ async fn fetch_session_reports_cumulative_progress_while_fetching() {
                 "fetch-live-progress-topic",
                 std::slice::from_ref(&range),
                 usize::MAX,
+                &std::collections::HashSet::new(),
                 &cancelled,
                 &mut |n| seen.push(n),
             )
@@ -3392,6 +3852,7 @@ async fn fetch_names_a_broker_refusal_immediately_instead_of_blaming_the_deadlin
                 "no-such-topic-anywhere",
                 std::slice::from_ref(&range),
                 10,
+                &std::collections::HashSet::new(),
                 &cancelled,
                 &mut |_| {},
             )

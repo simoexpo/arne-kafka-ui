@@ -29,6 +29,11 @@ import { useShowDelay } from './useShowDelay'
 import { useTimelinePage } from './useTimelinePage'
 import { TimelineHeader } from './TimelineHeader'
 
+// Uniform page size everywhere (owner ruling 2026-08-25, reverting the
+// brief 300-row scroll pages): a page COSTS `limit × partitions` fetched
+// records whatever its row count, so bigger pages were slower pages on a
+// bandwidth-bound link. Small pages arrive fast; the load-ahead trigger and
+// the warm fetch session are what make scrolling seamless.
 const PAGE_LIMIT = 100
 // ~20 auto-continues per gesture; the policy lives in
 // lib/timeline/postPage.ts.
@@ -1034,7 +1039,7 @@ export function Timeline({
       }
       return
     }
-    const { pinnedTop, nearBottom } = classifyScroll({ scrollTop, scrollHeight, clientHeight })
+    const { pinnedTop, nearBottom, approachingBottom } = classifyScroll({ scrollTop, scrollHeight, clientHeight })
     // Inspection pause: closing the LAST inspection is a
     // click, not a scroll event — handleToggleExpand (and noteOutcome's own
     // eviction pruning) consult this to know whether the viewport happens to
@@ -1071,9 +1076,14 @@ export function Timeline({
         bump()
       }
     }
-    if (nearBottom && !state.loading) {
-      if (continueDirection === 'back') continueScan()
-      else loadOlder()
+    if (!state.loading) {
+      if (continueDirection === 'back') {
+        // Continuing a stopped scan is deliberate broker work: it still
+        // waits for the reader to actually reach the edge.
+        if (nearBottom) continueScan()
+      } else if (activeFilterApiRef.current === null ? approachingBottom : nearBottom) {
+        loadOlder()
+      }
     }
   }
 

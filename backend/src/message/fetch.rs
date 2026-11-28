@@ -1,5 +1,6 @@
 use super::range::PartitionRange;
 use super::schema_registry::SchemaRegistry;
+use super::timeline::leftovers::Leftovers;
 use super::{HeaderOut, MessageOut, decode};
 use crate::cluster::{ADMIN_TIMEOUT, ClusterHandle, build_client_config, ffi, throwaway_group_id};
 use crate::config::ClusterConfig;
@@ -58,6 +59,19 @@ pub fn consumer_mint_count(topic: &str) -> u64 {
 /// `cluster::ADMIN_TIMEOUT` (same value today, coincidentally); this one
 /// bounds a single poll loop's real time, not one Kafka admin RPC.
 const FETCH_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a fetch may wait for its FIRST record before giving up. A
+/// consumer is built per fetch, so this covers a connection handshake and a
+/// metadata round trip as well as the broker's own latency — counting all of
+/// that against the delivery window made chunks stall for reasons that had
+/// nothing to do with what the link can carry, and each stall then halved
+/// the window and paid for another consumer (measured: a scan that read 44
+/// records in 160s).
+const FIRST_RECORD_ALLOWANCE: Duration = Duration::from_secs(20);
+
+/// Bound on repositioning a live assignment — local bookkeeping plus, at
+/// worst, one metadata wait; never a data round trip.
+const SEEK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct RawRecord {
@@ -120,17 +134,40 @@ pub fn watermarks_blocking(
         .iter()
         .map(|p| (topic.to_string(), p.id()))
         .collect();
-    let lo = ffi::offsets_by_partition(handle, &wanted, ffi::OffsetSpec::Earliest, ADMIN_TIMEOUT)?;
-    // A scan decides whether a partition is exhausted by comparing against the
-    // head, so this caller cannot accept a cached one — a stale value would
-    // change what it does, not merely what it shows. It still populates the
-    // shared cache for readers that can.
-    let mut heads = crate::cluster::admin::Watermarks::always_fresh(handle, "messages");
-    heads.ensure(&wanted)?;
-    let hi: std::collections::HashMap<i32, i64> = wanted
-        .iter()
-        .filter_map(|(t, p)| heads.get(t, *p).map(|v| (*p, v)))
-        .collect();
+    // The two offset reads are independent — one round trip each — and this
+    // path runs on EVERY timeline page: measured over a 165ms link, a page's
+    // three sequential admin round trips cost 0.50s, and this removes one of
+    // them. Each admin call owns its own librdkafka queue (see
+    // `ffi::AdminCall::new`), so concurrent calls cannot cross results.
+    //
+    // A scan decides whether a partition is exhausted by comparing against
+    // the head, so the head cannot come from a cache — a stale value would
+    // change what the scan DOES, not merely what it shows. `always_fresh`
+    // keeps that guarantee while still populating the shared cache for
+    // readers that can accept an older value.
+    type Heads = std::collections::HashMap<i32, i64>;
+    let (lo, hi) = std::thread::scope(|scope| {
+        let earliest = scope.spawn(|| {
+            ffi::offsets_by_partition(handle, &wanted, ffi::OffsetSpec::Earliest, ADMIN_TIMEOUT)
+        });
+        let latest = scope.spawn(|| -> Result<Heads, ApiError> {
+            let mut heads = crate::cluster::admin::Watermarks::always_fresh(handle, "messages");
+            heads.ensure(&wanted)?;
+            Ok(wanted
+                .iter()
+                .filter_map(|(t, p)| heads.get(t, *p).map(|v| (*p, v)))
+                .collect())
+        });
+        let joined = |r: std::thread::Result<Result<_, ApiError>>| match r {
+            Ok(inner) => inner,
+            Err(_) => Err(ApiError::kafka(
+                &handle.name,
+                "reading topic bounds panicked",
+            )),
+        };
+        (joined(earliest.join()), joined(latest.join()))
+    });
+    let (lo, hi) = (lo?, hi?);
     let mut wm = Vec::new();
     for p in t.partitions() {
         // A partition whose own entry failed is skipped rather than reported
@@ -140,6 +177,38 @@ pub fn watermarks_blocking(
         }
     }
     Ok(wm)
+}
+
+/// The topic bounds a BACKWARD page resuming from a cursor actually needs,
+/// in one round trip instead of three.
+///
+/// Such a page is walking away from the head, and the head is the only thing
+/// the other two calls (topic metadata, latest offsets) establish:
+///
+/// * the partitions come from the cursor — they are the ones this scan is
+///   walking, and a partition created since cannot hold anything OLDER than
+///   the cursor, so a backward page could not show it anyway;
+/// * the low watermark is load-bearing (it bounds every window and is what
+///   "reached the start of the topic" means), so it is read fresh;
+/// * the high watermark is used only to clamp a position, and a cursor
+///   position is by construction at or below the head — so a bound just
+///   above it clamps nothing, and leaves no window able to claim it reaches
+///   the head (which is what licenses an end-of-partition event to end a
+///   scan — see `fetch_ranges`).
+pub fn back_cursor_bounds_blocking(
+    handle: &ClusterHandle,
+    topic: &str,
+    positions: &[(i32, i64)],
+) -> Result<Vec<(i32, i64, i64)>, ApiError> {
+    let wanted: Vec<(String, i32)> = positions
+        .iter()
+        .map(|&(p, _)| (topic.to_string(), p))
+        .collect();
+    let lo = ffi::offsets_by_partition(handle, &wanted, ffi::OffsetSpec::Earliest, ADMIN_TIMEOUT)?;
+    Ok(positions
+        .iter()
+        .filter_map(|&(p, pos)| lo.get(&p).map(|&lo| (p, lo, pos + 1)))
+        .collect())
 }
 
 /// Result of a bounded Kafka fetch: the records actually delivered, plus
@@ -214,7 +283,16 @@ pub fn fetch_ranges_blocking(
     cap: usize,
     cancelled: &AtomicBool,
 ) -> Result<FetchOutcome, ApiError> {
-    FetchSession::new(cfg, topic)?.fetch_ranges(topic, ranges, cap, cancelled, &mut |_| {})
+    // A caller with no watermark knowledge cannot say which windows reach
+    // the head, so no EOF is treated as completion evidence here.
+    FetchSession::new(cfg, topic)?.fetch_ranges(
+        topic,
+        ranges,
+        cap,
+        &HashSet::new(),
+        cancelled,
+        &mut |_| {},
+    )
 }
 
 /// One fetch consumer, reusable across many `fetch_ranges` calls. A page's
@@ -227,7 +305,6 @@ pub fn fetch_ranges_blocking(
 pub struct FetchSession {
     consumer: BaseConsumer,
     cluster: String,
-    topic: String,
 }
 
 impl FetchSession {
@@ -247,7 +324,6 @@ impl FetchSession {
         Ok(Self {
             consumer,
             cluster: cfg.name.clone(),
-            topic: topic.to_string(),
         })
     }
 
@@ -261,6 +337,10 @@ impl FetchSession {
         topic: &str,
         ranges: &[PartitionRange],
         cap: usize,
+        // Partitions whose requested window reaches the partition's head.
+        // ONLY for these does a `PartitionEOF` prove the window was scanned
+        // to completion — see the poll loop below.
+        reaches_head: &HashSet<i32>,
         cancelled: &AtomicBool,
         on_fetched: &mut dyn FnMut(u64),
     ) -> Result<FetchOutcome, ApiError> {
@@ -286,6 +366,17 @@ impl FetchSession {
             });
         }
         record_fetch_call(topic);
+        // Drop the previous assignment BEFORE taking the new one. This
+        // session is reused across chunks and topics, and consecutive chunks
+        // re-assign the SAME partitions at DIFFERENT offsets — for which
+        // librdkafka does not purge the queued records, because from its
+        // point of view the partition never left the assignment. Those stale
+        // records sit above the new window, and a record above the window
+        // used to mark that partition "scanned to completion", which made
+        // the engine treat its real records as confirmed holes and skip
+        // them. Removing every partition first forces the purge (owner
+        // ruling 2026-08-28: never skip a message).
+        let _ = self.consumer.unassign();
         let mut tpl = TopicPartitionList::new();
         for r in &ranges {
             tpl.add_partition_offset(topic, r.partition, Offset::Offset(r.start))
@@ -296,13 +387,35 @@ impl FetchSession {
         self.consumer
             .assign(&tpl)
             .map_err(|e| crate::error::from_kafka(&self.cluster, "assign partitions", &e))?;
+        // Re-assigning a partition this consumer ALREADY holds does not
+        // reposition it: librdkafka sees the partition as still assigned, so
+        // it keeps the old fetch position and the records (and the
+        // end-of-partition events) already queued for it. `seek` is the
+        // operation that actually moves a live assignment, and it purges
+        // that partition's queue as it goes — without it, a reused session
+        // served a window from the previous window's leftovers, or sat out
+        // the fetch deadline delivering nothing at all
+        // (owner ruling 2026-08-28: never skip a message).
+        for r in &ranges {
+            self.consumer
+                .seek(topic, r.partition, Offset::Offset(r.start), SEEK_TIMEOUT)
+                .map_err(|e| crate::error::from_kafka(&self.cluster, "seek to window", &e))?;
+        }
 
         let starts: HashMap<i32, i64> = ranges.iter().map(|r| (r.partition, r.start)).collect();
         let targets: HashMap<i32, i64> = ranges.iter().map(|r| (r.partition, r.end)).collect();
         let mut done: HashMap<i32, bool> = ranges.iter().map(|r| (r.partition, false)).collect();
         let mut out = Vec::new();
         let mut last_error: Option<String> = None;
-        let deadline = Instant::now() + FETCH_DEADLINE;
+        // The deadline bounds DELIVERY, not connection: a consumer is built
+        // per fetch (the only discipline that never skips records), and on a
+        // WAN its handshake can eat most of a fixed window. Counting that as
+        // delivery made every chunk look slower than the link really is, so
+        // the engine kept shrinking its windows and a scan collapsed into
+        // hundreds of tiny fetches (measured 2026-08-28: 251s for 155
+        // records). The clock therefore restarts when the first record
+        // lands: a fetch is bounded by setup plus one full delivery window.
+        let mut deadline = Instant::now() + FIRST_RECORD_ALLOWANCE;
 
         while done.values().any(|d| !d)
             && Instant::now() < deadline
@@ -315,12 +428,22 @@ impl FetchSession {
         {
             match self.consumer.poll(Duration::from_millis(200)) {
                 Some(Ok(msg)) => {
+                    // One pooled consumer serves every topic in a cluster,
+                    // so a record from the topic it served last must never
+                    // reach this topic's caller. `assign` purges the queues
+                    // it replaces, which should make this impossible — this
+                    // is the belt to that braces, and it is the guard that
+                    // keeps the view honest if librdkafka ever queues a
+                    // record across an assignment change.
+                    if msg.topic() != topic {
+                        continue;
+                    }
                     let p = msg.partition();
                     // Belt to `assign`'s queue purge: a record below this
                     // call's own window can only be a leftover from an
                     // earlier assignment — drop it, never deliver or let it
                     // steer completion.
-                    if msg.offset() < starts[&p] {
+                    if !starts.contains_key(&p) || msg.offset() < starts[&p] {
                         continue;
                     }
                     let end = targets[&p];
@@ -330,13 +453,28 @@ impl FetchSession {
                     }
                     let offset = msg.offset();
                     out.push(RawRecord::from_borrowed(&msg));
+                    if out.len() == 1 {
+                        // Delivery has started: give it a full window.
+                        deadline = Instant::now() + FETCH_DEADLINE;
+                    }
                     on_fetched(out.len() as u64);
                     if offset + 1 >= end {
                         done.insert(p, true);
                     }
                 }
                 Some(Err(rdkafka::error::KafkaError::PartitionEOF(p))) => {
-                    done.insert(p, true);
+                    // "You have reached the end of this partition" only says
+                    // anything about a window that runs to the end of it. For
+                    // a window in the middle of the log the event cannot be
+                    // about this window at all: it is left over from an
+                    // earlier assignment on this reused consumer. Honouring
+                    // it there marked a window complete having delivered
+                    // nothing, so the engine took its real records for
+                    // confirmed holes and the reader never saw them
+                    // (owner ruling 2026-08-28: never skip a message).
+                    if reaches_head.contains(&p) {
+                        done.insert(p, true);
+                    }
                 }
                 Some(Err(e)) => {
                     if let Some(message) = fatal_fetch_error(&e) {
@@ -408,58 +546,80 @@ pub async fn to_one_message_out(r: RawRecord, sr: Option<&SchemaRegistry>) -> Me
     }
 }
 
-/// Warm sessions between pages (prefetch ruling 2026-08-25, option 1): a
-/// reader scrolling back issues page after page against the same topic, and
-/// each used to pay the consumer's connection setup again. A finished page
-/// checks its session in here; the next page for the same (cluster, topic)
-/// checks it out instead of minting. Strictly bounded, strictly demand-
-/// driven: one pooled session per (cluster, topic), held at most
-/// `POOL_TTL` beyond its last use — the expiry task below actively drops
-/// it, so an abandoned tab leaves no idle consumer doing periodic metadata
-/// refreshes against brokers nobody is looking at.
-const POOL_TTL: Duration = Duration::from_secs(30);
+/// What a finished page leaves behind for the next one. DATA ONLY — never
+/// a Kafka client (owner ruling 2026-08-28, after reuse cost real data):
+/// a consumer re-assigned to the same partitions at new offsets keeps the
+/// previous window's queued records and end-of-partition events, because
+/// librdkafka sees the partition as never having left the assignment. A
+/// window could then be reported fully scanned having delivered nothing,
+/// and the engine took its real records for confirmed holes. Every fetch
+/// therefore builds its own consumer, exactly as it did before that
+/// optimisation; what carries between pages is memory, which cannot lie
+/// about what a broker sent. Held at most `POOL_TTL` beyond its last use.
+const POOL_TTL: Duration = Duration::from_secs(300);
 
 struct PooledSession {
-    session: FetchSession,
+    warm: WarmPage,
     generation: u64,
 }
 
-static FETCH_POOL: OnceLock<Mutex<HashMap<(String, String), PooledSession>>> = OnceLock::new();
+/// What one page learned that the next page for the same topic can use
+/// straight away: the records it fetched but never showed, and the
+/// per-partition span this link was observed to sustain inside the fetch
+/// deadline. Both are pure accelerators — a page given `WarmPage::cold()`
+/// behaves identically, only slower.
+pub struct WarmPage {
+    /// The topic this state was learned on. A cluster-wide session hops
+    /// between topics, and NONE of this state is transferable: records
+    /// belong to one topic's offsets, and a sustainable span depends on
+    /// that topic's record sizes. Checkout drops it on a mismatch rather
+    /// than reinterpreting it.
+    pub topic: String,
+    /// See `timeline::leftovers`.
+    pub leftovers: Option<Leftovers>,
+    /// See `timeline::engine`'s `reduced_span`.
+    pub span_ceiling: Option<u64>,
+}
+
+impl WarmPage {
+    pub fn cold(topic: &str) -> Self {
+        WarmPage {
+            topic: topic.to_string(),
+            leftovers: None,
+            span_ceiling: None,
+        }
+    }
+}
+
+static FETCH_POOL: OnceLock<Mutex<HashMap<String, PooledSession>>> = OnceLock::new();
 static POOL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn pool() -> &'static Mutex<HashMap<(String, String), PooledSession>> {
+fn pool() -> &'static Mutex<HashMap<String, PooledSession>> {
     FETCH_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// A session for one page: the pooled one when a recent page warmed it,
-/// a fresh mint otherwise.
-pub fn checkout_session(cfg: &ClusterConfig, topic: &str) -> Result<FetchSession, ApiError> {
-    let key = (cfg.name.clone(), topic.to_string());
-    if let Some(pooled) = pool()
+/// A session for one page: the pooled one when a recent page warmed it —
+/// along with whatever records that page left behind — a fresh mint
+/// otherwise.
+pub fn checkout_warm(cluster: &str, topic: &str) -> WarmPage {
+    pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&key)
-    {
-        return Ok(pooled.session);
-    }
-    FetchSession::new(cfg, topic)
+        .remove(cluster)
+        .filter(|pooled| pooled.warm.topic == topic)
+        .map(|pooled| pooled.warm)
+        .unwrap_or_else(|| WarmPage::cold(topic))
 }
 
-/// Returns a page's session to the pool for the next page to reuse. Only a
-/// page that ended NORMALLY should check in — a session that saw an error
-/// is dropped by simply not calling this. The assignment is cleared first
-/// so a pooled session fetches nothing while it waits.
-pub fn checkin_session(session: FetchSession) {
-    let _ = session.consumer.unassign();
-    let key = (session.cluster.clone(), session.topic.clone());
+/// Leaves a finished page's carried records for the next page on the same
+/// topic. Only a page that ended NORMALLY should check in.
+pub fn checkin_warm(cluster: &str, warm: WarmPage) {
+    let key = cluster.to_string();
     let generation = POOL_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    pool().lock().unwrap_or_else(|e| e.into_inner()).insert(
-        key.clone(),
-        PooledSession {
-            session,
-            generation,
-        },
-    );
+    pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone(), PooledSession { warm, generation });
     // Active expiry — lazy eviction would let the last session of a closed
     // tab live forever, holding connections and refreshing metadata for
     // nobody. The generation guard keeps an expiry from reaping a NEWER
@@ -469,6 +629,118 @@ pub fn checkin_session(session: FetchSession) {
         let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
         if guard.get(&key).is_some_and(|p| p.generation == generation) {
             guard.remove(&key);
+        }
+    });
+}
+
+/// How many connected-but-unused fetch consumers to keep ready per cluster,
+/// and how long an unused one may wait.
+///
+/// A consumer is used for exactly ONE fetch — reuse is what silently skipped
+/// messages (see the pool comment above) — so a scan pays a consumer build
+/// per chunk. Building one is cheap locally and seconds over a WAN, which
+/// made scans four times slower than they were when a consumer was (unsafely)
+/// reused. A spare is therefore built and CONNECTED ahead of time, off the
+/// critical path, while the previous chunk is still fetching: the handshake
+/// still happens per fetch, it just no longer happens while a reader waits.
+///
+/// Scale cost: one Metadata request per spare built, and at most
+/// `SPARE_TARGET` idle connections per cluster somebody is actively reading
+/// — never for a cluster nobody has asked about, and dropped after
+/// `SPARE_TTL` of nobody asking again.
+const SPARE_TARGET: usize = 1;
+const SPARE_TTL: Duration = Duration::from_secs(60);
+/// Bound on warming one spare: a connect plus one Metadata round trip.
+const WARM_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Spare {
+    session: FetchSession,
+    made_at: i64,
+}
+
+static SPARES: OnceLock<Mutex<HashMap<String, Vec<Spare>>>> = OnceLock::new();
+static REPLENISHING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn spares() -> &'static Mutex<HashMap<String, Vec<Spare>>> {
+    SPARES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn replenishing() -> &'static Mutex<HashSet<String>> {
+    REPLENISHING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// The consumer for one fetch: a ready, already-connected spare when one is
+/// waiting, otherwise built here and now. Used once either way.
+pub fn take_consumer(cfg: &ClusterConfig, topic: &str) -> Result<FetchSession, ApiError> {
+    let ready = {
+        let mut guard = spares().lock().unwrap_or_else(|e| e.into_inner());
+        let stack = guard.entry(cfg.name.clone()).or_default();
+        let now = crate::util::now_ms();
+        stack.retain(|s| now - s.made_at < SPARE_TTL.as_millis() as i64);
+        stack.pop().map(|s| s.session)
+    };
+    // Replenish for the NEXT fetch while this one is on the wire.
+    replenish_spares(cfg, topic);
+    match ready {
+        Some(session) => Ok(session),
+        None => FetchSession::new(cfg, topic),
+    }
+}
+
+/// Builds and connects one spare in the background, up to `SPARE_TARGET`.
+fn replenish_spares(cfg: &ClusterConfig, topic: &str) {
+    {
+        let guard = spares().lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&cfg.name)
+            .is_some_and(|s| s.len() >= SPARE_TARGET)
+        {
+            return;
+        }
+    }
+    // One build at a time per cluster. Without this, a reader paging faster
+    // than a handshake takes starts a fresh connect on every page —
+    // background work competing with the very fetch it exists to help.
+    if !replenishing()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cfg.name.clone())
+    {
+        return;
+    }
+    let cluster = cfg.name.clone();
+    let cfg = cfg.clone();
+    let topic = topic.to_string();
+    tokio::task::spawn_blocking(move || {
+        let built = FetchSession::new(&cfg, &topic).inspect(|session| {
+            // Pay the connect and the metadata round trip HERE, off the path
+            // a reader waits on. Failure is not an error: a spare is only
+            // ever an accelerator, and a caller that finds none builds its
+            // own.
+            let _ = session.consumer.fetch_metadata(Some(&topic), WARM_TIMEOUT);
+        });
+        if let Ok(session) = built {
+            let mut guard = spares().lock().unwrap_or_else(|e| e.into_inner());
+            let stack = guard.entry(cfg.name.clone()).or_default();
+            if stack.len() < SPARE_TARGET {
+                stack.push(Spare {
+                    session,
+                    made_at: crate::util::now_ms(),
+                });
+            }
+        }
+        replenishing()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cfg.name);
+    });
+    // Idle clusters keep nothing: a spare nobody claimed is dropped.
+    tokio::spawn(async move {
+        tokio::time::sleep(SPARE_TTL).await;
+        let mut guard = spares().lock().unwrap_or_else(|e| e.into_inner());
+        let now = crate::util::now_ms();
+        if let Some(stack) = guard.get_mut(&cluster) {
+            stack.retain(|s| now - s.made_at < SPARE_TTL.as_millis() as i64);
         }
     });
 }

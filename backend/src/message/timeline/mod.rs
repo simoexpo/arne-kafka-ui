@@ -36,6 +36,7 @@ mod anchor;
 mod cursor;
 mod engine;
 mod event;
+pub(crate) mod leftovers;
 mod merge;
 mod window;
 

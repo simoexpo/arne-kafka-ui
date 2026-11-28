@@ -284,14 +284,31 @@ pub async fn timeline_sse(
                 let handle = handle.clone();
                 let topic = topic.clone();
                 tokio::task::spawn_blocking(move || -> Result<PositionsAndWatermarks, ApiError> {
-                    let wm = fetch::watermarks_blocking(&handle, &topic)?;
-                    let positions = match source {
-                        PositionSource::FromCursor(positions) => positions,
-                        PositionSource::FromAnchor(input) => timeline::resolve_positions_blocking(
-                            &handle, &topic, &wm, input, direction,
-                        )?,
-                    };
-                    Ok((positions, wm))
+                    match source {
+                        // A backward page resuming from a cursor needs one
+                        // round trip, not three — see
+                        // `back_cursor_bounds_blocking`. Every page pays this
+                        // before it can fetch anything, and scrolling back is
+                        // the commonest thing a reader does.
+                        PositionSource::FromCursor(positions)
+                            if direction == timeline::Direction::Back =>
+                        {
+                            let wm =
+                                fetch::back_cursor_bounds_blocking(&handle, &topic, &positions)?;
+                            Ok((positions, wm))
+                        }
+                        PositionSource::FromCursor(positions) => {
+                            let wm = fetch::watermarks_blocking(&handle, &topic)?;
+                            Ok((positions, wm))
+                        }
+                        PositionSource::FromAnchor(input) => {
+                            let wm = fetch::watermarks_blocking(&handle, &topic)?;
+                            let positions = timeline::resolve_positions_blocking(
+                                &handle, &topic, &wm, input, direction,
+                            )?;
+                            Ok((positions, wm))
+                        }
+                    }
                 })
                 .await
                 .map_err(ApiError::task_join)?

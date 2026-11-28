@@ -52,6 +52,14 @@ pub fn build_client_config(cfg: &ClusterConfig) -> ClientConfig {
     cc.set("bootstrap.servers", &cfg.bootstrap);
     cc.set("allow.auto.create.topics", "false");
     cc.set("socket.keepalive.enable", "true");
+    // Per-partition fetch cap. librdkafka's 1 MiB default carries only ~100
+    // records of a 10 KB topic per round trip, which on a 165ms link
+    // (measured) throttles a scan to a fraction of the available bandwidth —
+    // and it silently makes a topic whose messages exceed the cap
+    // unreadable. The TOTAL stays bounded by librdkafka's own queue limits
+    // (`queued.max.messages.kbytes`, 64 MiB by default), so this raises how
+    // much ONE round trip may carry, not how much memory a consumer may hold.
+    cc.set("fetch.message.max.bytes", (4 * 1024 * 1024).to_string());
     if cfg.broker_call_stats_ms > 0 {
         cc.set(
             "statistics.interval.ms",
@@ -513,6 +521,21 @@ mod tests {
         assert_eq!(cc.get("bootstrap.servers"), Some("b:9092"));
         assert_eq!(cc.get("security.protocol"), Some("plaintext"));
         assert_eq!(cc.get("allow.auto.create.topics"), Some("false"));
+    }
+
+    /// librdkafka's default per-partition fetch cap is 1 MiB, which is both
+    /// slow over a high-latency link (one round trip carries only ~100
+    /// records of 10 KB) and a correctness trap: a topic holding messages
+    /// larger than the cap cannot be consumed at all. Raised deliberately,
+    /// with the total still bounded by librdkafka's own queue limits.
+    #[test]
+    fn fetch_cap_is_raised_above_the_1mib_default() {
+        let cc = build_client_config(&base("a"));
+        let cap: usize = cc.get("fetch.message.max.bytes").unwrap().parse().unwrap();
+        assert!(
+            cap >= 4 * 1024 * 1024,
+            "a round trip must be able to carry a real batch, and a large message must be readable at all: {cap}"
+        );
     }
 
     #[test]

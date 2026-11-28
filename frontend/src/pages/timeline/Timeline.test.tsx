@@ -194,7 +194,9 @@ function scrollToTopFarFromBottom() {
 // nothing-happens close.
 function consumeLandingEcho() {
   const el = screen.getByTestId('timeline-scroll')
-  const restoreScrollHeight = stubScrollHeight(2000)
+  // scrollHeight far enough that scrollTop 500 sits outside EVERY zone,
+  // including the two-viewport load-ahead one (remaining 3900 >= 1200).
+  const restoreScrollHeight = stubScrollHeight(5000)
   const restoreClientHeight = stubClientHeight(600)
   try {
     fireEvent.scroll(el, { target: { scrollTop: 500 } })
@@ -421,6 +423,51 @@ describe('Timeline', () => {
 
     expect(screen.getByText('p0·9')).toBeInTheDocument()
     expect(screen.getByText('p0·3')).toBeInTheDocument()
+  })
+
+  it('the next back page starts loading a viewport before the reader reaches the bottom', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', mk(9))
+    await emit(0, 'page_end', { cursor: cur({ 0: 9 }), exhausted: false })
+
+    // 500px short of the bottom in a 600px viewport: approaching, NOT near.
+    const restoreScrollHeight = stubScrollHeight(2000)
+    const restoreClientHeight = stubClientHeight(600)
+    try {
+      fireEvent.scroll(screen.getByTestId('timeline-scroll'), { target: { scrollTop: 900 } })
+    } finally {
+      restoreScrollHeight()
+      restoreClientHeight()
+    }
+    expect(FakeEventSource.instances).toHaveLength(2)
+    expect(FakeEventSource.instances[1].url).toBe(url({ direction: 'back', limit: '100', cursor: cur({ 0: 9 }) }))
+  })
+
+  // Owner report 2026-08-25: continuous scrolling inside the load-ahead zone
+  // fired the same edge page repeatedly — each event closed and re-issued
+  // the in-flight request (state.loading updates a render late), so over a
+  // slow link the page only survived once the reader STOPPED scrolling.
+  it('a burst of scroll events in the load-ahead zone issues the edge page exactly once', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', mk(9))
+    await emit(0, 'page_end', { cursor: cur({ 0: 9 }), exhausted: false })
+
+    const restoreScrollHeight = stubScrollHeight(2000)
+    const restoreClientHeight = stubClientHeight(600)
+    try {
+      // Three frames of one continuous scroll, all inside the zone, all
+      // before React re-renders loading:true into the handler's closure.
+      fireEvent.scroll(screen.getByTestId('timeline-scroll'), { target: { scrollTop: 900 } })
+      fireEvent.scroll(screen.getByTestId('timeline-scroll'), { target: { scrollTop: 950 } })
+      fireEvent.scroll(screen.getByTestId('timeline-scroll'), { target: { scrollTop: 1000 } })
+    } finally {
+      restoreScrollHeight()
+      restoreClientHeight()
+    }
+    expect(FakeEventSource.instances).toHaveLength(2)
+    expect(FakeEventSource.instances[1].closed).toBe(false) // still open, never restarted
   })
 
   it('an empty page with a non-null cursor auto-continues without a user click', async () => {
