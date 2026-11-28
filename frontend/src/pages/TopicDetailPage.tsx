@@ -42,7 +42,7 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
           <CopyButton text={topic} label={topic} />
         </h1>
         <StalenessChip asOf={detail.data?.as_of ?? null} refreshing={detail.isFetching} failed={detail.isError} />
-        <AccessOps operations={detail.data?.authorized_operations ?? null} />
+        <AccessOps on="topic" operations={detail.data?.authorized_operations ?? null} />
         {detail.data && connection?.actions.publish && (
           <button
             type="button"

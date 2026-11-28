@@ -91,7 +91,7 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
                 <Stat label="protocol" value={detail.data.group_type || '—'} />
               </dl>
               <div className="mt-4">
-                <AccessOps operations={detail.data.authorized_operations} />
+                <AccessOps on="group" operations={detail.data.authorized_operations} />
               </div>
             </>
           )}

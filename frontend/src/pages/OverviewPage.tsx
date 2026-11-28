@@ -22,7 +22,7 @@ function AccessPanel({ access }: { access: KeyAccess }) {
         <p className="text-zinc-500">No cluster-level permissions. Topic and group permissions are shown on each topic and group page.</p>
       ) : (
         <>
-          <AccessOps operations={access.operations} />
+          <AccessOps on="cluster" operations={access.operations} />
           <p className={isMutating(access.operations) ? 'text-amber-700 dark:text-amber-300' : 'text-zinc-500'}>
             {isMutating(access.operations) ? 'This key can change this cluster.' : 'This key is read-only on the cluster.'}
           </p>
