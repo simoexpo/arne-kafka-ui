@@ -28,7 +28,7 @@ export function TopicsView({ cluster }: { cluster: string }) {
       .filter((t) => showInternal || !t.internal)
       .filter((t) => matchesEveryTerm(t.name, filter))
   }, [topics.data, filter, showInternal])
-  const window = useListWindow(matching.length, RENDER_STEP, RENDER_STEP)
+  const window = useListWindow(matching.length, RENDER_STEP)
   const visible = matching.slice(0, window.count)
 
   return (

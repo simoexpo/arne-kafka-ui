@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useParams } from '@tanstack/react-router'
 import { getGroupLag, getGroups } from '../api/client'
-import type { GroupLagEntry } from '../api/types'
+import type { GroupLagEntry, GroupSummary } from '../api/types'
 import { CopyButton } from '../components/CopyButton'
 import { FilterInput } from '../components/FilterInput'
 import { Panel } from '../components/Panel'
@@ -10,14 +10,15 @@ import { StalenessChip } from '../components/StalenessChip'
 import { Hint } from '../components/Hint'
 import { statedLag } from '../lib/lag'
 import { useListWindow } from '../lib/listWindow'
+import { useOnScreen } from '../lib/onScreen'
 import { matchesEveryTerm } from '../lib/nameMatch'
 
 /// FE windowing over the single groups response: rendering is free, so the
 /// window grows as the reader scrolls and never unmounts under them.
 const RENDER_STEP = 100
-/// Lag costs one broker request per group, so what we ask for is bounded by
-/// the viewport — the chunk of rows on screen — never by scroll depth.
-const LAG_CHUNK = 50
+/// Lag costs one broker request per group, so rows are read a block at a
+/// time and only while their block is on screen, never by scroll depth.
+const LAG_BLOCK = 50
 
 export function GroupsView({ cluster }: { cluster: string }) {
   const [filter, setFilter] = useState('')
@@ -31,18 +32,8 @@ export function GroupsView({ cluster }: { cluster: string }) {
   const matching = useMemo(() => {
     return (groups.data?.groups ?? []).filter((g) => matchesEveryTerm(g.group_id, filter))
   }, [groups.data, filter])
-  const window = useListWindow(matching.length, RENDER_STEP, LAG_CHUNK)
-  const visible = matching.slice(0, window.count)
-
-  // Only the rows on screen: off-screen groups are never inspected.
-  const shown = matching.slice(window.viewport.start, window.viewport.end).map((g) => g.group_id)
-  const lag = useQuery({
-    queryKey: ['group-lag', cluster, shown],
-    queryFn: ({ signal }) => getGroupLag(cluster, shown, signal),
-    enabled: shown.length > 0,
-    refetchInterval: 10_000,
-  })
-  const lagOf = (group: string) => lag.data?.groups.find((e) => e.group_id === group)
+  const window = useListWindow(matching.length, RENDER_STEP)
+  const blocks = inBlocks(matching.slice(0, window.count), LAG_BLOCK)
 
   return (
     // The page itself never scrolls: header and filter stay put, and the list
@@ -78,34 +69,61 @@ export function GroupsView({ cluster }: { cluster: string }) {
           <thead className="text-xs text-zinc-500">
             <tr><th className="py-1">group</th><th>state</th><th>protocol</th><th>members</th><th>total lag</th></tr>
           </thead>
-          <tbody>
-            {visible.map((g) => (
-              <tr key={g.group_id} data-testid="group-row" className="border-t border-zinc-100 dark:border-zinc-800">
-                <td className="py-1.5">
-                  <Link
-                    to="/c/$cluster/consumers/$group"
-                    params={{ cluster, group: g.group_id }}
-                    className="font-mono text-blue-600 hover:underline dark:text-blue-400"
-                  >
-                    {g.group_id}
-                  </Link>
-                  <span className="ml-1.5">
-                    <CopyButton text={g.group_id} label={g.group_id} />
-                  </span>
-                </td>
-                <td>{g.state}</td>
-                <td className="text-zinc-500">{protocolLabel(g)}</td>
-                <MemberCount count={g.member_count ?? lagOf(g.group_id)?.member_count ?? null} pending={lag.isPending} />
-                <td>
-                  <TotalLag entry={lagOf(g.group_id)} pending={lag.isPending} />
-                </td>
-              </tr>
-            ))}
-          </tbody>
+          {blocks.map((block, index) => (
+            <GroupBlock key={index} cluster={cluster} groups={block} />
+          ))}
         </table>
         </div>
       </Panel>
     </div>
+  )
+}
+
+function inBlocks<T>(rows: T[], size: number): T[][] {
+  const blocks: T[][] = []
+  for (let start = 0; start < rows.length; start += size) blocks.push(rows.slice(start, start + size))
+  return blocks
+}
+
+function GroupBlock({ cluster, groups }: { cluster: string; groups: GroupSummary[] }) {
+  const [block, onScreen] = useOnScreen()
+  const groupIds = groups.map((g) => g.group_id)
+  const lag = useQuery({
+    queryKey: ['group-lag', cluster, groupIds],
+    queryFn: ({ signal }) => getGroupLag(cluster, groupIds, signal),
+    enabled: onScreen,
+    refetchInterval: 10_000,
+  })
+  const lagOf = (group: string) => lag.data?.groups.find((e) => e.group_id === group)
+  // Pending covers a block nobody has seen yet as well as one being read:
+  // both are "not read", which a dash would misstate as "read, nothing found".
+  const unread = lag.isPending
+
+  return (
+    <tbody ref={block}>
+      {groups.map((g) => (
+        <tr key={g.group_id} data-testid="group-row" className="border-t border-zinc-100 dark:border-zinc-800">
+          <td className="py-1.5">
+            <Link
+              to="/c/$cluster/consumers/$group"
+              params={{ cluster, group: g.group_id }}
+              className="font-mono text-blue-600 hover:underline dark:text-blue-400"
+            >
+              {g.group_id}
+            </Link>
+            <span className="ml-1.5">
+              <CopyButton text={g.group_id} label={g.group_id} />
+            </span>
+          </td>
+          <td>{g.state}</td>
+          <td className="text-zinc-500">{protocolLabel(g)}</td>
+          <MemberCount count={g.member_count ?? lagOf(g.group_id)?.member_count ?? null} reading={unread} />
+          <td>
+            <TotalLag entry={lagOf(g.group_id)} reading={unread} />
+          </td>
+        </tr>
+      ))}
+    </tbody>
   )
 }
 
@@ -128,15 +146,16 @@ function Reading({ what }: { what: string }) {
 }
 
 /// A count the cluster-wide list could not take comes from the visible page's
-/// batch instead. Until it arrives it is stated as unknown, never as zero: the
-/// classic describe reports no members for a KIP-848 group however many it has.
-function MemberCount({ count, pending }: { count: number | null; pending: boolean }) {
+/// batch instead. A batch that settles without it leaves the count unknown,
+/// never zero: the classic describe reports no members for a KIP-848 group
+/// however many it has.
+function MemberCount({ count, reading }: { count: number | null; reading: boolean }) {
   if (count != null) return <td data-testid="group-members">{count}</td>
-  if (pending) return <td data-testid="group-members"><Reading what="this group's members" /></td>
+  if (reading) return <td data-testid="group-members"><Reading what="this group's members" /></td>
   return (
     <td data-testid="group-members" className="text-zinc-400">
       —
-      <Hint text="a KIP-848 group's members cannot be counted from this view — open the group to see them" />
+      <Hint text="a KIP-848 group's members cannot be counted from this view; open the group to see them" />
     </td>
   )
 }
@@ -144,8 +163,8 @@ function MemberCount({ count, pending }: { count: number | null; pending: boolea
 /// Lag for one row. A dash is not zero: it means the group has committed
 /// nothing anywhere (no position to be behind) or its lookup failed, and the
 /// hint says which.
-function TotalLag({ entry, pending }: { entry?: GroupLagEntry; pending: boolean }) {
-  if (!entry && pending) return <Reading what="this group's offsets" />
+function TotalLag({ entry, reading }: { entry?: GroupLagEntry; reading: boolean }) {
+  if (!entry && reading) return <Reading what="this group's offsets" />
   if (entry?.total_lag != null) {
     const { text, title } = statedLag(entry.total_lag, entry.unreadable_partitions)
     return (
@@ -165,7 +184,7 @@ function TotalLag({ entry, pending }: { entry?: GroupLagEntry; pending: boolean 
 
 function whyNoLag(entry?: GroupLagEntry): string {
   if (!entry) return 'no lag reported for this group'
-  if (entry.error) return `Kafka couldn't read this group's offsets — ${entry.error}`
+  if (entry.error) return `Kafka couldn't read this group's offsets: ${entry.error}`
   if (entry.unreadable_partitions > 0) return `none of this group's ${entry.unreadable_partitions} committed partition(s) could be read`
   return 'this group has not committed any offset, so it has no position to be behind'
 }

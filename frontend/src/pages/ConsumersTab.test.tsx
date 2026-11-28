@@ -45,10 +45,11 @@ describe('ConsumersTab', () => {
     expect(link).toHaveAttribute('target', '_blank')
     expect(link).toHaveAttribute('rel', 'noreferrer')
     expect(link).toHaveAttribute('title', "open this group's page in a new tab")
+    const row = link.closest('details')!
+    expect(row.open).toBe(false)
     await user.click(link)
     expect(router.state.location.pathname).toBe(here)
-    // the expansion did not open as a side effect of following the link
-    expect(screen.queryByText('committed')).toBeNull()
+    expect(row.open).toBe(false)
   })
 
   it('renders current rate and consumer groups with lag', async () => {
@@ -186,7 +187,7 @@ describe('ConsumersTab', () => {
     expect(await screen.findByText('billing')).toBeInTheDocument()
     expect(within(screen.getByTestId('group-lag').parentElement!).getByTestId('hint')).toHaveAttribute(
       'title',
-      "Kafka couldn't read this group's offsets — Broker: Not coordinator for group",
+      "Kafka couldn't read this group's offsets: Broker: Not coordinator for group",
     )
   })
 

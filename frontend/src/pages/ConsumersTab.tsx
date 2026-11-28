@@ -131,7 +131,7 @@ function GroupRow({ cluster, group }: { cluster: string; group: TopicGroupLag })
               <Hint
                 text={
                   group.error
-                    ? `Kafka couldn't read this group's offsets — ${group.error}`
+                    ? `Kafka couldn't read this group's offsets: ${group.error}`
                     : group.unreadable_partitions > 0
                       ? `none of this group's ${group.unreadable_partitions} committed partition(s) on this topic could be read`
                       : NO_COMMIT_TITLE

@@ -1,6 +1,10 @@
 import { afterEach } from 'vitest'
 import { cleanup } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
+import { FakeIntersectionObserver, resetOnScreen } from './fake-intersection-observer'
+
+// jsdom has no layout, so no IntersectionObserver: tests say what is on screen.
+;(globalThis as Record<string, unknown>).IntersectionObserver = FakeIntersectionObserver
 
 afterEach(() => {
   cleanup()
@@ -8,6 +12,7 @@ afterEach(() => {
   // time-display mode) — jsdom's localStorage otherwise survives across
   // tests in the SAME file, leaking one test's toggle into the next.
   localStorage.clear()
+  resetOnScreen()
 })
 
 // jsdom performs no layout: every element reports offsetWidth/offsetHeight

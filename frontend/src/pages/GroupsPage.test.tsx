@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { putOnScreen } from '../test/fake-intersection-observer'
 import { renderWithRouter } from '../test/utils'
 import { GroupsView } from './GroupsPage'
 import * as client from '../api/client'
@@ -95,30 +96,6 @@ describe('GroupsView', () => {
     expect(screen.getByText('1 groups')).toBeInTheDocument()
   })
 
-  // Owner design 2026-08-19: lag costs one broker request per group, so the
-  // page asks for it ONLY for the rows it is showing.
-  it('requests lag for the visible page only, and renders it per row', async () => {
-    const many = Array.from({ length: 60 }, (_, i) => ({
-      group_id: `g-${String(i).padStart(2, '0')}`,
-      state: 'Stable',
-      protocol_type: 'consumer',
-      group_type: 'Classic',
-      member_count: 1,
-    }))
-    vi.mocked(client.getGroups).mockResolvedValue({ groups: many, as_of: Date.now() })
-    vi.mocked(client.getGroupLag).mockResolvedValue({
-      groups: [{ group_id: 'g-00', total_lag: 42, unreadable_partitions: 0, member_count: null, error: null }],
-      as_of: Date.now(),
-    })
-    await renderWithRouter(<GroupsView cluster="prod" />)
-    await screen.findByText('g-00')
-    const asked = vi.mocked(client.getGroupLag).mock.calls.at(-1)![1]
-    expect(asked).toHaveLength(50)
-    expect(asked).toContain('g-00')
-    expect(asked).not.toContain('g-50')
-    expect(await screen.findByText('42')).toBeInTheDocument()
-  })
-
   it('scrolls only inside the list: the panel owns a scroller and no ancestor scrolls', async () => {
     vi.mocked(client.getGroups).mockResolvedValue({
       groups: [{ group_id: 'billing', state: 'Stable', protocol_type: 'consumer', member_count: 1, group_type: 'Classic' }],
@@ -133,36 +110,115 @@ describe('GroupsView', () => {
     }
   })
 
-  it('scrolling extends the window without unmounting loaded rows, and slides the lag viewport with the reader', async () => {
-    const many = Array.from({ length: 120 }, (_, i) => ({
+  const blockIndex = (block: Element) => Array.from(block.parentElement!.querySelectorAll('tbody')).indexOf(block as HTMLTableSectionElement)
+  const askedGroups = () => vi.mocked(client.getGroupLag).mock.calls.map((call) => call[1])
+  const manyGroups = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
       group_id: `g-${String(i).padStart(3, '0')}`,
       state: 'Stable',
       protocol_type: 'consumer',
       group_type: 'Classic',
       member_count: 1,
     }))
-    vi.mocked(client.getGroups).mockResolvedValue({ groups: many, as_of: Date.now() })
+
+  // Lag costs one broker request per group, so the page asks for it only for
+  // the blocks of rows on screen.
+  it('reads lag only for the block of rows on screen, and for the next block once the reader reaches it', async () => {
+    vi.mocked(client.getGroups).mockResolvedValue({ groups: manyGroups(120), as_of: Date.now() })
+    vi.mocked(client.getGroupLag).mockResolvedValue({ groups: [], as_of: Date.now() })
+    putOnScreen((block) => blockIndex(block) === 0)
+
+    await renderWithRouter(<GroupsView cluster="prod" />)
+    await screen.findByText('g-000')
+
+    expect(screen.getAllByTestId('group-row')).toHaveLength(100)
+    await waitFor(() => expect(askedGroups()).toHaveLength(1))
+    expect(askedGroups()[0]).toEqual(manyGroups(50).map((g) => g.group_id))
+
+    putOnScreen((block) => blockIndex(block) === 1)
+
+    await waitFor(() => expect(askedGroups()).toHaveLength(2))
+    expect(askedGroups()[1]).toEqual(manyGroups(100).slice(50).map((g) => g.group_id))
+  })
+
+  it('scrolling extends the window without unmounting loaded rows', async () => {
+    vi.mocked(client.getGroups).mockResolvedValue({ groups: manyGroups(120), as_of: Date.now() })
     vi.mocked(client.getGroupLag).mockResolvedValue({ groups: [], as_of: Date.now() })
     await renderWithRouter(<GroupsView cluster="prod" />)
     await screen.findByText('g-000')
-    // first window: 100 rows mounted, lag asked for the top chunk only
     expect(screen.getAllByTestId('group-row')).toHaveLength(100)
-    expect(vi.mocked(client.getGroupLag).mock.calls.at(-1)![1]).not.toContain('g-050')
 
-    // reader scrolls deep: rows ~85–103 in view (100 rows ≈ 33px each)
     const scroller = screen.getByTestId('list-scroller')
     Object.defineProperty(scroller, 'scrollHeight', { value: 3300, configurable: true })
     Object.defineProperty(scroller, 'clientHeight', { value: 600, configurable: true })
     fireEvent.scroll(scroller, { target: { scrollTop: 2800 } })
 
-    // the window grew to the whole list, nothing unmounted
     await waitFor(() => expect(screen.getAllByTestId('group-row')).toHaveLength(120))
     expect(screen.getByText('g-000')).toBeInTheDocument()
-    // lag follows the viewport: the chunk in view, never the whole scrollback
-    const asked = vi.mocked(client.getGroupLag).mock.calls.at(-1)![1]
-    expect(asked).toContain('g-099')
-    expect(asked).not.toContain('g-000')
-    expect(asked.length).toBeLessThanOrEqual(100)
+  })
+
+  it('a block that is not on screen asks nothing and shows its rows as not read yet', async () => {
+    vi.mocked(client.getGroups).mockResolvedValue({ groups: manyGroups(60), as_of: Date.now() })
+    vi.mocked(client.getGroupLag).mockResolvedValue({
+      groups: manyGroups(50).map((g) => ({ group_id: g.group_id, total_lag: 1, unreadable_partitions: 0, member_count: null, error: null })),
+      as_of: Date.now(),
+    })
+    putOnScreen((block) => blockIndex(block) === 0)
+
+    await renderWithRouter(<GroupsView cluster="prod" />)
+    await waitFor(() => expect(screen.getAllByTestId('group-total-lag')).toHaveLength(50))
+
+    const rows = screen.getAllByTestId('group-row')
+    expect(within(rows[49]).getByTestId('group-total-lag')).toHaveTextContent('1')
+    expect(within(rows[50]).getByRole('status', { name: /reading/ })).toBeInTheDocument()
+    expect(within(rows[50]).queryByTestId('hint')).not.toBeInTheDocument()
+    expect(askedGroups().flat()).not.toContain('g-050')
+  })
+
+  it('a list that shrank under a deep scroll has its remaining rows read once their block is back on screen', async () => {
+    vi.mocked(client.getGroups).mockResolvedValue({ groups: manyGroups(150), as_of: Date.now() })
+    vi.mocked(client.getGroupLag).mockResolvedValue({ groups: [], as_of: Date.now() })
+    putOnScreen((block) => blockIndex(block) === 1)
+    const { queryClient } = await renderWithRouter(<GroupsView cluster="prod" />)
+    await screen.findByText('g-000')
+    await waitFor(() => expect(askedGroups()).toHaveLength(1))
+    vi.mocked(client.getGroupLag).mockResolvedValue({
+      groups: [{ group_id: 'next', total_lag: 5, unreadable_partitions: 0, member_count: 3, error: null }],
+      as_of: Date.now(),
+    })
+    const uncounted = { group_id: 'next', state: 'Stable', protocol_type: '', group_type: 'Consumer', member_count: null }
+
+    act(() => {
+      queryClient.setQueryData(['groups', 'prod'], { groups: [uncounted], as_of: Date.now() })
+    })
+    await waitFor(() => expect(screen.getAllByTestId('group-row')).toHaveLength(1))
+    expect(askedGroups()).not.toContainEqual(['next'])
+    putOnScreen((block) => blockIndex(block) === 0)
+
+    await waitFor(() => expect(askedGroups().at(-1)).toEqual(['next']))
+    expect(await screen.findByTestId('group-total-lag')).toHaveTextContent('5')
+    expect(screen.getByTestId('group-members')).toHaveTextContent('3')
+    expect(screen.queryByRole('status', { name: /reading/ })).not.toBeInTheDocument()
+  })
+
+  it('a block that left the screen is no longer refreshed, and is read again when it comes back', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      vi.mocked(client.getGroups).mockResolvedValue({ groups: manyGroups(3), as_of: Date.now() })
+      vi.mocked(client.getGroupLag).mockResolvedValue({ groups: [], as_of: Date.now() })
+      await renderWithRouter(<GroupsView cluster="prod" />)
+      await screen.findByText('g-000')
+      await waitFor(() => expect(askedGroups()).toHaveLength(1))
+
+      putOnScreen(() => false)
+      await act(() => vi.advanceTimersByTimeAsync(25_000))
+      expect(askedGroups()).toHaveLength(1)
+
+      putOnScreen(() => true)
+      await waitFor(() => expect(askedGroups()).toHaveLength(2))
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('a row whose lag is undetermined shows a dash, not a zero', async () => {
@@ -238,7 +294,7 @@ describe('GroupsView', () => {
     const cell = await screen.findByTestId('group-total-lag')
     expect(within(cell.parentElement!).getByTestId('hint')).toHaveAttribute(
       'title',
-      "Kafka couldn't read this group's offsets — Broker: Not coordinator",
+      "Kafka couldn't read this group's offsets: Broker: Not coordinator",
     )
   })
 
@@ -302,7 +358,10 @@ describe('GroupsView', () => {
     const members = within(rows[0]).getByTestId('group-members')
     await waitFor(() => expect(members).toHaveTextContent('—'))
     expect(members).not.toHaveAttribute('title')
-    expect(within(members).getByTestId('hint')).toHaveAttribute('title', expect.stringContaining('KIP-848'))
+    expect(within(members).getByTestId('hint')).toHaveAttribute(
+      'title',
+      "a KIP-848 group's members cannot be counted from this view; open the group to see them",
+    )
     expect(rows[1]).toHaveTextContent('Classic')
     expect(rows[1].querySelector('[data-testid="group-members"]')).toHaveTextContent('2')
   })
@@ -320,7 +379,7 @@ describe('GroupsView', () => {
     })
     await renderWithRouter(<GroupsView cluster="prod" />)
     await screen.findByText('next')
-    expect(await screen.findByTestId('group-members')).toHaveTextContent('3')
+    await waitFor(() => expect(screen.getByTestId('group-members')).toHaveTextContent('3'))
   })
 
   // A broker too old to report the protocol must not be labelled either way.
