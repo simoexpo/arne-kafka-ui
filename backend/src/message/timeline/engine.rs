@@ -41,8 +41,19 @@ fn no_progress_message() -> &'static str {
     "the cluster didn't return new records within the fetch deadline"
 }
 
-fn no_progress_error(cluster: &str) -> ApiError {
-    ApiError::fetch_deadline(cluster, no_progress_message())
+/// A deadline that expired after the broker kept ERRORING is a different
+/// story from one that expired in silence — when the fetch loop saw errors,
+/// the last one is named here instead of hidden behind a bare timeout
+/// (owner ruling 2026-08-25: never blame a timeout for a refusal).
+fn no_progress_error(cluster: &str, last_broker_error: Option<&str>) -> ApiError {
+    let message = match last_broker_error {
+        Some(e) => format!(
+            "{} — the broker kept answering with: {e}",
+            no_progress_message()
+        ),
+        None => no_progress_message().to_string(),
+    };
+    ApiError::fetch_deadline(cluster, message)
 }
 
 /// Per-partition span of one scan iteration ("chunk"): used by every chunk
@@ -652,6 +663,7 @@ pub fn run_page(
                     }
                 };
 
+            let chunk_broker_error = outcome.last_error.clone();
             let (mut streams, is_complete) =
                 select_partition_streams(outcome.records, &windows, &outcome.complete, direction);
 
@@ -691,7 +703,9 @@ pub fn run_page(
                 // Truthful about WHOSE deadline this is (see
                 // `no_progress_message`'s own doc comment) — never blames
                 // Kafka for our own `fetch_ranges_blocking` cap.
-                let _ = tx.send(no_progress_error(&handle.name).into()).await;
+                let _ = tx
+                    .send(no_progress_error(&handle.name, chunk_broker_error.as_deref()).into())
+                    .await;
                 return;
             }
 
@@ -856,10 +870,28 @@ mod tests {
     /// gets its own code, which the frontend renders headline-free.
     #[test]
     fn no_progress_error_code_never_renders_as_kafka_unreachable() {
-        let err = no_progress_error("prod");
+        let err = no_progress_error("prod", None);
         assert_eq!(err.code, "fetch_deadline");
         assert_eq!(err.message, no_progress_message());
         assert_eq!(err.cluster.as_deref(), Some("prod"));
         assert!(err.retriable, "a stalled fetch is worth retrying");
+    }
+
+    /// A deadline that expired while the broker kept ERRORING names the
+    /// error — a bare timeout would hide a refusal behind our own cap
+    /// (owner ruling 2026-08-25).
+    #[test]
+    fn no_progress_error_names_the_broker_error_it_kept_seeing() {
+        let err = no_progress_error(
+            "prod",
+            Some("Message consumption error: NotLeaderForPartition"),
+        );
+        assert_eq!(err.code, "fetch_deadline");
+        assert!(
+            err.message.contains("NotLeaderForPartition"),
+            "the repeated broker error must be named: {}",
+            err.message
+        );
+        assert!(err.message.contains(no_progress_message()));
     }
 }

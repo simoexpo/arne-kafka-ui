@@ -163,6 +163,35 @@ pub fn watermarks_blocking(
 pub struct FetchOutcome {
     pub records: Vec<RawRecord>,
     pub complete: HashSet<i32>,
+    /// The last transient broker error the poll loop saw, if any — so a
+    /// deadline that expires after repeated errors can NAME them instead of
+    /// reporting a bare timeout as if the cluster had simply been quiet.
+    pub last_error: Option<String>,
+}
+
+/// A poll error no amount of waiting will fix, with its product-voice
+/// message; `None` for anything genuinely transient (the deadline bounds
+/// those, as before). Fatal means: retrying inside this fetch cannot
+/// succeed, so the honest move is to stop immediately and say why —
+/// swallowing an ACL refusal until the deadline expires reported "the
+/// cluster didn't return new records" for a topic Kafka refused outright.
+fn fatal_fetch_error(err: &rdkafka::error::KafkaError) -> Option<String> {
+    use rdkafka::error::RDKafkaErrorCode as C;
+    match err.rdkafka_error_code() {
+        Some(C::TopicAuthorizationFailed) => {
+            Some("Kafka refused to read this topic — authorization failed".into())
+        }
+        Some(C::GroupAuthorizationFailed) => {
+            Some("Kafka refused this read — group authorization failed".into())
+        }
+        Some(C::ClusterAuthorizationFailed) => {
+            Some("Kafka refused this read — cluster authorization failed".into())
+        }
+        Some(C::UnknownTopicOrPartition) | Some(C::UnknownTopic) | Some(C::UnknownPartition) => {
+            Some("this topic no longer exists on the cluster".into())
+        }
+        _ => None,
+    }
 }
 
 /// Scans the requested half-open `[start, end)` offset ranges, one poll
@@ -207,6 +236,11 @@ impl FetchSession {
             .set("group.id", throwaway_group_id("fetch"))
             .set("enable.auto.commit", "false")
             .set("enable.partition.eof", "true")
+            // Every fetch here follows a successful metadata/watermark step,
+            // so the topic exists — librdkafka's default 30s grace that
+            // MASKS unknown-topic errors (waiting for metadata propagation)
+            // only converts a crisp refusal into silence. 0 = surface it.
+            .set("topic.metadata.propagation.max.ms", "0")
             .create()
             .map_err(|e| crate::error::from_kafka(&cfg.name, "create fetch consumer", &e))?;
         Ok(Self {
@@ -246,6 +280,7 @@ impl FetchSession {
             return Ok(FetchOutcome {
                 records: Vec::new(),
                 complete: trivially_complete,
+                last_error: None,
             });
         }
         record_fetch_call(topic);
@@ -264,6 +299,7 @@ impl FetchSession {
         let targets: HashMap<i32, i64> = ranges.iter().map(|r| (r.partition, r.end)).collect();
         let mut done: HashMap<i32, bool> = ranges.iter().map(|r| (r.partition, false)).collect();
         let mut out = Vec::new();
+        let mut last_error: Option<String> = None;
         let deadline = Instant::now() + FETCH_DEADLINE;
 
         while done.values().any(|d| !d)
@@ -300,7 +336,13 @@ impl FetchSession {
                 Some(Err(rdkafka::error::KafkaError::PartitionEOF(p))) => {
                     done.insert(p, true);
                 }
-                Some(Err(_)) | None => {} // transient; deadline bounds us
+                Some(Err(e)) => {
+                    if let Some(message) = fatal_fetch_error(&e) {
+                        return Err(ApiError::broker_refused(&self.cluster, message));
+                    }
+                    last_error = Some(e.to_string()); // transient; deadline bounds us
+                }
+                None => {}
             }
         }
         let mut complete: HashSet<i32> = done
@@ -312,6 +354,7 @@ impl FetchSession {
         Ok(FetchOutcome {
             records: out,
             complete,
+            last_error,
         })
     }
 }
@@ -360,5 +403,48 @@ pub async fn to_one_message_out(r: RawRecord, sr: Option<&SchemaRegistry>) -> Me
                 value: String::from_utf8_lossy(&v).into_owned(),
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+
+    /// A poll error no amount of waiting will fix must be named, in product
+    /// voice, instead of being swallowed until the deadline blames a timeout
+    /// (owner ruling 2026-08-25: an ACL-refused topic reported "the cluster
+    /// didn't return new records within the fetch deadline" — a lie).
+    #[test]
+    fn authorization_refusals_and_vanished_topics_are_fatal_and_named() {
+        let auth = KafkaError::MessageConsumption(RDKafkaErrorCode::TopicAuthorizationFailed);
+        assert_eq!(
+            fatal_fetch_error(&auth).as_deref(),
+            Some("Kafka refused to read this topic — authorization failed")
+        );
+        let gone = KafkaError::MessageConsumption(RDKafkaErrorCode::UnknownTopicOrPartition);
+        assert_eq!(
+            fatal_fetch_error(&gone).as_deref(),
+            Some("this topic no longer exists on the cluster")
+        );
+        let cluster = KafkaError::MessageConsumption(RDKafkaErrorCode::ClusterAuthorizationFailed);
+        assert_eq!(
+            fatal_fetch_error(&cluster).as_deref(),
+            Some("Kafka refused this read — cluster authorization failed")
+        );
+    }
+
+    /// Anything else stays transient: the deadline bounds it, exactly as
+    /// before. PartitionEOF never reaches the classifier (the poll loop
+    /// handles it first), but it must be non-fatal here regardless.
+    #[test]
+    fn transient_errors_are_not_fatal() {
+        for e in [
+            KafkaError::MessageConsumption(RDKafkaErrorCode::OperationTimedOut),
+            KafkaError::MessageConsumption(RDKafkaErrorCode::BrokerTransportFailure),
+            KafkaError::PartitionEOF(3),
+        ] {
+            assert_eq!(fatal_fetch_error(&e), None, "{e}");
+        }
     }
 }

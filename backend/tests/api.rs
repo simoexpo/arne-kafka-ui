@@ -3241,6 +3241,54 @@ async fn fetch_session_reports_cumulative_progress_while_fetching() {
     );
 }
 
+/// A fetch the broker REFUSES (here: a topic that doesn't exist; on real
+/// clusters: an ACL denial) must end immediately with the refusal named —
+/// not poll in silence until the 10s deadline and then report "the cluster
+/// didn't return new records", blaming a timeout for a refusal
+/// (owner ruling 2026-08-25).
+#[tokio::test]
+async fn fetch_names_a_broker_refusal_immediately_instead_of_blaming_the_deadline() {
+    use arne::message::fetch::FetchSession;
+    use arne::message::range::PartitionRange;
+
+    let bootstrap = start_kafka().await;
+    let cfg = cluster_cfg("test", &bootstrap);
+    let started = std::time::Instant::now();
+    let err = tokio::task::spawn_blocking(move || {
+        let session = FetchSession::new(&cfg, "no-such-topic-anywhere").unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let range = PartitionRange {
+            partition: 0,
+            start: 0,
+            end: 10,
+        };
+        session
+            .fetch_ranges(
+                "no-such-topic-anywhere",
+                std::slice::from_ref(&range),
+                10,
+                &cancelled,
+                &mut |_| {},
+            )
+            .unwrap_err()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(err.code, "broker_refused");
+    assert!(
+        err.message.contains("no longer exists"),
+        "the refusal must be named in product voice: {}",
+        err.message
+    );
+    assert!(!err.retriable, "a refusal is not retriable");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "must fail fast, not ride out the 10s fetch deadline: took {:?}",
+        started.elapsed()
+    );
+}
+
 /// The messages-timeline design supersedes both `/messages` (browse) and
 /// `/search` — "both DELETED — one code path wins" (the timeline). Neither
 /// route exists in the router any more. Owner ruling (I3): an unknown path

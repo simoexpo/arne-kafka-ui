@@ -123,6 +123,18 @@ impl ApiError {
             retriable: true,
         }
     }
+    /// The broker answered and said no (an ACL refusal, a vanished topic) —
+    /// not a timeout, not unreachability: retrying cannot help, so
+    /// `retriable` is false and the message names the refusal outright.
+    pub fn broker_refused(cluster: &str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "broker_refused",
+            message: message.into(),
+            cluster: Some(cluster.into()),
+            retriable: false,
+        }
+    }
     pub fn kafka(cluster: &str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_GATEWAY,
