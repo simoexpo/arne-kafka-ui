@@ -1181,6 +1181,7 @@ export function Timeline({
         proposals={filterProposals}
         onProposalsOpenChange={setProposalsOpen}
         progress={progressVisible ? { scanned: progressScanned, matches: progressMatches, budget: knownBudget } : null}
+        loading={state.loading}
         onCancel={handleCancelScan}
       />
       <JumpControl onJump={handleJump} partitionIds={partitionIds} />

@@ -221,6 +221,18 @@ describe('Timeline', () => {
     expect(rows[1]).toHaveTextContent('p0·1')
   })
 
+  // Owner feedback 2026-08-25 (real-cluster slowness): a page in flight
+  // over a slow link used to look like a hang — nothing anywhere said
+  // "working on it". The bar must say so while the page loads, and stop
+  // saying so the moment it lands.
+  it('a page in flight shows a visible loading state, gone once the page ends', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    expect(screen.getByTestId('page-loading')).toBeInTheDocument()
+    await settleWithOneRow()
+    expect(screen.queryByTestId('page-loading')).not.toBeInTheDocument()
+  })
+
   // Owner feedback 2026-08-15: the header used to show the loaded COUNT,
   // which saturates (and lies) at the store's 2000-row cap. It now shows the
   // loaded WINDOW's own time range instead — oldest (bottom row) to newest

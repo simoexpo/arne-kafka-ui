@@ -7,6 +7,7 @@ export function FilterBar({
   proposals,
   onProposalsOpenChange,
   progress,
+  loading,
   onCancel,
 }: {
   value: string
@@ -19,6 +20,10 @@ export function FilterBar({
   // `gestureBudgetRef` and `knownBudget`) — null only until at least one
   // page's budget has actually been observed.
   progress: { scanned: number; matches: number; budget: number | null } | null
+  // A page is on the wire right now. Over a slow link that used to look
+  // like a hang (owner feedback 2026-08-25) — say so, in the same corner the
+  // scan progress uses, until the progress row takes the space over.
+  loading: boolean
   onCancel: () => void
 }) {
   return (
@@ -27,6 +32,11 @@ export function FilterBar({
         <FilterInput value={value} onChange={onChange} placeholder="filter messages…" ariaLabel="filter messages" className="w-full" fullWidth proposals={proposals} onOpenChange={onProposalsOpenChange} />
       </div>
       <FilterHelp />
+      {loading && !progress && (
+        <span data-testid="page-loading" className="animate-pulse text-xs text-zinc-500 dark:text-zinc-400">
+          loading messages…
+        </span>
+      )}
       {progress && (
         <div data-testid="filter-progress" className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
           <span>
