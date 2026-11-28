@@ -15,7 +15,7 @@ use rdkafka::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::KafkaResult;
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -52,14 +52,6 @@ pub fn build_client_config(cfg: &ClusterConfig) -> ClientConfig {
     cc.set("bootstrap.servers", &cfg.bootstrap);
     cc.set("allow.auto.create.topics", "false");
     cc.set("socket.keepalive.enable", "true");
-    // Per-partition fetch cap. librdkafka's 1 MiB default carries only ~100
-    // records of a 10 KB topic per round trip, which on a 165ms link
-    // (measured) throttles a scan to a fraction of the available bandwidth —
-    // and it silently makes a topic whose messages exceed the cap
-    // unreadable. The TOTAL stays bounded by librdkafka's own queue limits
-    // (`queued.max.messages.kbytes`, 64 MiB by default), so this raises how
-    // much ONE round trip may carry, not how much memory a consumer may hold.
-    cc.set("fetch.message.max.bytes", (4 * 1024 * 1024).to_string());
     if cfg.broker_call_stats_ms > 0 {
         cc.set(
             "statistics.interval.ms",
@@ -88,25 +80,6 @@ pub fn build_client_config(cfg: &ClusterConfig) -> ClientConfig {
         }
     }
     cc
-}
-
-/// Monotonic per-process counter backing `throwaway_group_id`, shared across
-/// every call site that mints one.
-static THROWAWAY_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Mints a throwaway consumer group.id for pure assign()-based consumption
-/// with no group management involved (a bounded fetch, a live tail):
-/// librdkafka's consumer machinery requires a group.id even though no real
-/// consumer group is ever joined, subscribed to, or committed against.
-/// `kind` (e.g. "fetch", "tail") only distinguishes call sites for
-/// debugging; the id itself is otherwise arbitrary and never reused.
-pub fn throwaway_group_id(kind: &str) -> String {
-    let seq = THROWAWAY_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!(
-        "arne-{kind}-{}-{}-{seq}",
-        std::process::id(),
-        crate::util::now_ms()
-    )
 }
 
 pub struct ClusterHandle {
@@ -156,6 +129,7 @@ pub struct ClusterHandle {
     /// What librdkafka counted itself sending, per broker and per API. Empty
     /// unless a stats interval is configured.
     pub call_stats: Arc<call_stats::CallStats>,
+    pub read_pool: Arc<crate::kafka::ReadPool>,
     /// Test-only tallies of the per-group broker reads this handle made. On
     /// the handle rather than in a global, so concurrent tests sharing a
     /// broker cannot read each other's traffic.
@@ -201,6 +175,7 @@ impl ClusterHandle {
             .schema_registry
             .as_ref()
             .map(|sr| Arc::new(SchemaRegistry::new(&sr.url)));
+        let read_pool = crate::kafka::ReadPool::new(config.clone(), call_stats.clone());
         Ok(Self {
             name: config.name.clone(),
             config,
@@ -222,6 +197,7 @@ impl ClusterHandle {
             schema_registry,
             consumer: RwLock::new(Arc::new(consumer)),
             call_stats,
+            read_pool,
             offset_fetches: std::sync::Mutex::new(std::collections::HashMap::new()),
             watermark_fetches: std::sync::Mutex::new(std::collections::HashMap::new()),
             health_failures: AtomicU32::new(0),
@@ -521,21 +497,6 @@ mod tests {
         assert_eq!(cc.get("bootstrap.servers"), Some("b:9092"));
         assert_eq!(cc.get("security.protocol"), Some("plaintext"));
         assert_eq!(cc.get("allow.auto.create.topics"), Some("false"));
-    }
-
-    /// librdkafka's default per-partition fetch cap is 1 MiB, which is both
-    /// slow over a high-latency link (one round trip carries only ~100
-    /// records of 10 KB) and a correctness trap: a topic holding messages
-    /// larger than the cap cannot be consumed at all. Raised deliberately,
-    /// with the total still bounded by librdkafka's own queue limits.
-    #[test]
-    fn fetch_cap_is_raised_above_the_1mib_default() {
-        let cc = build_client_config(&base("a"));
-        let cap: usize = cc.get("fetch.message.max.bytes").unwrap().parse().unwrap();
-        assert!(
-            cap >= 4 * 1024 * 1024,
-            "a round trip must be able to carry a real batch, and a large message must be readable at all: {cap}"
-        );
     }
 
     #[test]

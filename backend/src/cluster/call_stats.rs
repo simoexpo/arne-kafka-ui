@@ -24,9 +24,9 @@
 //! deliver (it gives that client no event mask and no stats callback, so
 //! librdkafka discards its stats before anything can read them).
 //!
-//! What it does NOT count: the short-lived consumers `message::fetch`/`tail`
-//! build per request and destroy again. Their traffic is bounded by one
-//! request each and dies with them, so there is no cumulative tally to keep.
+//! Message reads do not go through librdkafka: the read pool (`kafka::pool`)
+//! counts its own requests here under the `direct` role, so one report still
+//! states everything a page cost.
 
 use rdkafka::Statistics;
 use std::collections::BTreeMap;
@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Which client a tally came from. Kept per role and summed on read, so a
 /// second resident client would be accounted for without changing a reader.
 pub const CONSUMER: &str = "consumer";
+pub const DIRECT: &str = "direct";
 #[cfg(test)]
 pub const ADMIN: &str = "admin";
 
@@ -92,6 +93,19 @@ impl CallStats {
 
     /// How many tallies have been taken. A caller draining the client's queue
     /// watches this to know whether a poll delivered anything.
+    pub fn count_direct(&self, broker: &str, api: &'static str) {
+        let mut tallies = self.tallies.lock().expect("call stats lock poisoned");
+        let tally = tallies.entry(DIRECT).or_default();
+        tally.sampled_at = crate::util::now_ms();
+        *tally
+            .per_broker
+            .entry(broker.to_string())
+            .or_default()
+            .entry(api.to_string())
+            .or_insert(0) += 1;
+        self.recorded.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn recorded(&self) -> u64 {
         self.recorded.load(Ordering::Relaxed)
     }
@@ -188,6 +202,23 @@ pub struct CallReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_calls_are_tallied_per_broker_and_show_in_the_report() {
+        let stats = CallStats::default();
+        stats.count_direct("b-1:9092", "Fetch");
+        stats.count_direct("b-1:9092", "Fetch");
+        stats.count_direct("b-2:9092", "ListOffsets");
+        let report = stats.report();
+        assert_eq!(report.totals.get("Fetch"), Some(&2));
+        assert_eq!(report.totals.get("ListOffsets"), Some(&1));
+        assert!(
+            report
+                .brokers
+                .iter()
+                .any(|b| b.broker == "b-2:9092" && b.calls.get("ListOffsets") == Some(&1))
+        );
+    }
 
     fn broker(name: &str, nodeid: i32, req: &[(&str, i64)]) -> rdkafka::statistics::Broker {
         let mut b = rdkafka::statistics::Broker {

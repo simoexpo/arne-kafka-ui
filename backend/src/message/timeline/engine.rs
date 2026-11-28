@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::cluster::ClusterHandle;
+use futures_util::future::BoxFuture;
 use crate::error::ApiError;
 use crate::message::MessageOut;
 use crate::message::fetch::{self, RawRecord};
@@ -267,15 +268,15 @@ fn plan_chunk_windows(
 /// `page_loop`'s never-skip / never-repeat invariants are exercised without
 /// a broker at all.
 pub(crate) trait ChunkSource: Send + Sync + 'static {
-    fn fetch(
-        &self,
-        topic: &str,
-        windows: &[PartitionRange],
+    fn fetch<'a>(
+        &'a self,
+        topic: &'a str,
+        windows: &'a [PartitionRange],
         cap: usize,
-        reaches_head: &HashSet<i32>,
-        cancelled: &AtomicBool,
-        on_fetched: &mut dyn FnMut(u64),
-    ) -> Result<fetch::FetchOutcome, ApiError>;
+        reaches_head: &'a HashSet<i32>,
+        cancelled: &'a AtomicBool,
+        on_fetched: &'a mut (dyn FnMut(u64) + Send),
+    ) -> BoxFuture<'a, Result<fetch::FetchOutcome, ApiError>>;
 }
 
 /// The real source: a consumer per fetch, taken from the ready spares when
@@ -283,27 +284,29 @@ pub(crate) trait ChunkSource: Send + Sync + 'static {
 /// the discipline that keeps the view honest; the spares keep it from
 /// costing a handshake while a reader waits.
 pub(crate) struct KafkaChunkSource {
-    pub cfg: crate::config::ClusterConfig,
+    pub pool: Arc<crate::kafka::ReadPool>,
+    pub cluster: String,
 }
 
 impl ChunkSource for KafkaChunkSource {
-    fn fetch(
-        &self,
-        topic: &str,
-        windows: &[PartitionRange],
+    fn fetch<'a>(
+        &'a self,
+        topic: &'a str,
+        windows: &'a [PartitionRange],
         cap: usize,
-        reaches_head: &HashSet<i32>,
-        cancelled: &AtomicBool,
-        on_fetched: &mut dyn FnMut(u64),
-    ) -> Result<fetch::FetchOutcome, ApiError> {
-        fetch::take_consumer(&self.cfg, topic)?.fetch_ranges(
+        _reaches_head: &'a HashSet<i32>,
+        cancelled: &'a AtomicBool,
+        on_fetched: &'a mut (dyn FnMut(u64) + Send),
+    ) -> BoxFuture<'a, Result<fetch::FetchOutcome, ApiError>> {
+        Box::pin(crate::kafka::fetch::fetch_windows(
+            &self.pool,
+            &self.cluster,
             topic,
             windows,
             cap,
-            reaches_head,
             cancelled,
             on_fetched,
-        )
+        ))
     }
 }
 
@@ -315,42 +318,24 @@ async fn scan_chunk(
     cancelled: &Arc<AtomicBool>,
     live: LiveProgress,
 ) -> Result<(fetch::FetchOutcome, Vec<PartitionRange>), ApiError> {
-    let topic = topic.to_string();
-    let task_windows = windows.clone();
-    let task_cancelled = cancelled.clone();
-    let source = source.clone();
-    let outcome = tokio::task::spawn_blocking(move || -> Result<fetch::FetchOutcome, ApiError> {
-        let cap = range::total(&task_windows) as usize;
-        // The fetch's own live progress: while the chunk is still on the
-        // wire, report records received so far (through the page gauge,
-        // so it can never contradict the merge's own numbers), at most
-        // once per FETCH_PROGRESS_INTERVAL. A send failure is ignored
-        // here — the chunk loop's cancellation check owns "client gone".
-        let mut last_emit = Instant::now();
-        let mut on_fetched = |fetched: u64| {
-            if last_emit.elapsed() < FETCH_PROGRESS_INTERVAL {
-                return;
-            }
-            last_emit = Instant::now();
-            if let Some(scanned) = gauge_advance(&live.gauge, live.base_scanned + fetched) {
-                let _ = live.tx.blocking_send(TimelineEvent::Progress {
-                    scanned,
-                    matches: live.base_matches,
-                    budget: live.budget,
-                });
-            }
-        };
-        source.fetch(
-            &topic,
-            &task_windows,
-            cap,
-            &reaches_head,
-            &task_cancelled,
-            &mut on_fetched,
-        )
-    })
-    .await
-    .unwrap_or_else(|join_err| Err(ApiError::task_join(join_err)))?;
+    let cap = range::total(&windows) as usize;
+    let mut last_emit = Instant::now();
+    let mut on_fetched = |fetched: u64| {
+        if last_emit.elapsed() < FETCH_PROGRESS_INTERVAL {
+            return;
+        }
+        last_emit = Instant::now();
+        if let Some(scanned) = gauge_advance(&live.gauge, live.base_scanned + fetched) {
+            let _ = live.tx.try_send(TimelineEvent::Progress {
+                scanned,
+                matches: live.base_matches,
+                budget: live.budget,
+            });
+        }
+    };
+    let outcome = source
+        .fetch(topic, &windows, cap, &reaches_head, cancelled, &mut on_fetched)
+        .await?;
     Ok((outcome, windows))
 }
 
@@ -737,7 +722,8 @@ pub fn run_page(
         // pages crawl (owner ruling 2026-08-25).
         let warm = fetch::checkout_warm(&handle.name, &topic);
         let source: Arc<dyn ChunkSource> = Arc::new(KafkaChunkSource {
-            cfg: handle.config.clone(),
+            pool: handle.read_pool.clone(),
+            cluster: handle.name.clone(),
         });
         let cluster = handle.name.clone();
         let ending = page_loop(tx, cancelled, handle, topic, req, source, warm).await;
@@ -804,8 +790,8 @@ async fn page_loop(
         // cancelled fetch always reports zero progress (see
         // `page_made_no_progress`'s cancellation carve-out), so
         // positions, budget, and `exhausted` all stay frozen — without
-        // this check the loop would spin forever, minting a fresh
-        // `BaseConsumer` every pass. No zombie scans.
+        // this check the loop would spin forever, issuing a fresh fetch
+        // every pass. No zombie scans.
         if cancelled.load(Ordering::SeqCst) {
             return None;
         }
@@ -1068,14 +1054,25 @@ mod tests {
     }
 
     impl ChunkSource for ScriptedSource {
-        fn fetch(
+        fn fetch<'a>(
+            &'a self,
+            _topic: &'a str,
+            windows: &'a [PartitionRange],
+            cap: usize,
+            _reaches_head: &'a HashSet<i32>,
+            _cancelled: &'a AtomicBool,
+            on_fetched: &'a mut (dyn FnMut(u64) + Send),
+        ) -> BoxFuture<'a, Result<fetch::FetchOutcome, ApiError>> {
+            Box::pin(async move { self.fetch_sync(windows, cap, on_fetched) })
+        }
+    }
+
+    impl ScriptedSource {
+        fn fetch_sync(
             &self,
-            _topic: &str,
             windows: &[PartitionRange],
             cap: usize,
-            _reaches_head: &HashSet<i32>,
-            _cancelled: &AtomicBool,
-            on_fetched: &mut dyn FnMut(u64),
+            on_fetched: &mut (dyn FnMut(u64) + Send),
         ) -> Result<fetch::FetchOutcome, ApiError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut budget = if self.deliver_cap == 0 {

@@ -8,6 +8,7 @@ use http_body_util::BodyExt;
 use rdkafka::ClientConfig;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
+use rdkafka::message::OwnedHeaders;
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ extern "C" fn remove_kafka_container() {
 const KAFKA_IMAGE_TAG: &str = "4.3.1";
 
 pub async fn start_kafka() -> String {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (_c, bootstrap) = KAFKA
         .get_or_init(|| async {
             // Fixed name + reuse: if a previous run was killed before its exit
@@ -199,20 +201,28 @@ pub fn state_with_call_stats(bootstrap: &str) -> AppState {
 }
 
 /// The tally as it stands, once one exists.
+/// The tally once it has SETTLED: librdkafka reports on its stats interval,
+/// so a page that finishes inside one interval has its admin calls land
+/// after it ended. Two identical readings an interval apart mean every
+/// call so far has been counted.
 pub async fn broker_calls(state: &AppState) -> BTreeMap<String, u64> {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let handle = state.registry.get("test").unwrap();
+    let mut last: Option<BTreeMap<String, u64>> = None;
     loop {
-        let handle = state.registry.get("test").unwrap();
         handle.serve_client_events();
         let report = handle.call_stats.report();
         if report.sampled_at.is_some() {
-            return report.totals;
+            if last.as_ref() == Some(&report.totals) {
+                return report.totals;
+            }
+            last = Some(report.totals);
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "no tally arrived — are stats enabled?"
+            "no settled tally arrived — are stats enabled?"
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 }
 
@@ -698,4 +708,92 @@ pub async fn produce(bootstrap: &str, topic: &str, count: usize) {
             .await
             .unwrap();
     }
+}
+
+pub async fn produce_aborted_then_committed(
+    bootstrap: &str,
+    topic: &str,
+) -> (Vec<String>, Vec<String>) {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut cc = client(bootstrap);
+    cc.set(
+        "transactional.id",
+        format!("arne-test-abort-{}-{unique}", std::process::id()),
+    );
+    let producer: FutureProducer = cc.create().unwrap();
+    producer.init_transactions(Duration::from_secs(10)).unwrap();
+
+    let aborted: Vec<String> = (0..3).map(|i| format!("aborted-{i}")).collect();
+    producer.begin_transaction().unwrap();
+    for v in &aborted {
+        producer
+            .send(
+                FutureRecord::to(topic).key("k").payload(v.as_str()),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+    }
+    producer.abort_transaction(Duration::from_secs(10)).unwrap();
+
+    let committed: Vec<String> = (0..3).map(|i| format!("committed-{i}")).collect();
+    producer.begin_transaction().unwrap();
+    for v in &committed {
+        producer
+            .send(
+                FutureRecord::to(topic).key("k").payload(v.as_str()),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+    }
+    producer.commit_transaction(Duration::from_secs(10)).unwrap();
+    (aborted, committed)
+}
+
+pub async fn create_topic_with_config(
+    bootstrap: &str,
+    name: &str,
+    partitions: i32,
+    config: &[(&str, &str)],
+) {
+    let admin: AdminClient<_> = client(bootstrap).create().unwrap();
+    let mut topic = NewTopic::new(name, partitions, TopicReplication::Fixed(1));
+    for (k, v) in config {
+        topic = topic.set(k, v);
+    }
+    admin
+        .create_topics(
+            &[topic],
+            &AdminOptions::new().operation_timeout(Some(Duration::from_secs(10))),
+        )
+        .await
+        .unwrap();
+}
+
+pub async fn produce_with_headers(
+    bootstrap: &str,
+    topic: &str,
+    key: &str,
+    value: &str,
+    headers: &[(&str, &[u8])],
+) {
+    let producer: FutureProducer = client(bootstrap).create().unwrap();
+    let mut hs = OwnedHeaders::new();
+    for (k, v) in headers {
+        hs = hs.insert(rdkafka::message::Header {
+            key: k,
+            value: Some(*v),
+        });
+    }
+    producer
+        .send(
+            FutureRecord::to(topic).key(key).payload(value).headers(hs),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
 }

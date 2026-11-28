@@ -1671,6 +1671,7 @@ async fn tail_streams_new_messages() {
     create_topic(&bootstrap, "tail-topic", 1).await;
     produce(&bootstrap, "tail-topic", 5).await; // pre-existing, must NOT appear
     let state = state_for(&bootstrap, vec![]);
+    let handle = handle_of(&state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1711,6 +1712,46 @@ async fn tail_streams_new_messages() {
         got,
         vec!["v0", "v1", "v2"],
         "tail must stream only new messages in order"
+    );
+    assert!(
+        handle.read_pool.connections_opened() >= 1,
+        "the tail reads through the pool"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_tail_stops_fetching_within_its_long_poll() {
+    let bootstrap = start_kafka().await;
+    create_topic(&bootstrap, "tail-cancel-topic", 1).await;
+    let state = state_for(&bootstrap, vec![]);
+    let handle = handle_of(&state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+    let res = reqwest::get(format!(
+        "http://{addr}/api/clusters/test/topics/tail-cancel-topic/tail"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let fetches = |h: &arne::cluster::ClusterHandle| {
+        h.call_stats
+            .report()
+            .totals
+            .get("Fetch")
+            .copied()
+            .unwrap_or(0)
+    };
+    assert!(fetches(&handle) >= 1, "an open tail long-polls");
+    drop(res);
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    let after_close = fetches(&handle);
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    assert_eq!(
+        fetches(&handle),
+        after_close,
+        "no long poll outlives the client"
     );
 }
 
@@ -3175,8 +3216,8 @@ async fn timeline_scan_stops_on_client_disconnect() {
 /// confirmed holes and never reached the reader. The handshake is the price
 /// of a view that cannot silently lose messages.
 #[tokio::test]
-async fn every_chunk_of_a_page_builds_its_own_consumer() {
-    use arne::message::fetch::{consumer_mint_count, fetch_call_count};
+async fn a_scan_of_several_chunks_opens_no_connection_after_the_first() {
+    use arne::message::fetch::fetch_call_count;
     use futures_util::StreamExt;
 
     let bootstrap = start_kafka().await;
@@ -3214,12 +3255,21 @@ async fn every_chunk_of_a_page_builds_its_own_consumer() {
         timeline_scan_budget: 6_000,
         ..(*state.limits).clone()
     });
+    let handle = state.registry.get("perchunk").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
 
+    let warming = reqwest::get(format!(
+        "http://{addr}/api/clusters/perchunk/topics/{topic}/timeline?direction=back&limit=10&anchor=latest"
+    ))
+    .await
+    .unwrap();
+    let _ = warming.bytes().await.unwrap();
+    let opened_before = handle.read_pool.connections_opened();
+    assert!(opened_before >= 1, "the warming page connected the pool");
+
     let calls_before = fetch_call_count(topic);
-    let mints_before = consumer_mint_count(topic);
     let res = reqwest::get(format!(
         "http://{addr}/api/clusters/perchunk/topics/{topic}/timeline?direction=back&limit=100&anchor=latest&filter=contains&q=never-matches-anything"
     ))
@@ -3237,17 +3287,14 @@ async fn every_chunk_of_a_page_builds_its_own_consumer() {
     );
 
     let calls = fetch_call_count(topic) - calls_before;
-    let mints = consumer_mint_count(topic) - mints_before;
     assert!(
         calls >= 2,
         "sanity: this scan must take several chunks, got {calls}"
     );
-    // At least one consumer per fetch: fewer would mean one was used twice,
-    // which is the reuse that silently skipped records. More is fine and
-    // expected — spares are built ahead of demand (see `take_consumer`).
-    assert!(
-        mints >= calls,
-        "a consumer must never serve two fetches: {mints} consumers for {calls} fetches"
+    assert_eq!(
+        handle.read_pool.connections_opened(),
+        opened_before,
+        "chunks ride warm connections"
     );
 }
 
@@ -3635,8 +3682,7 @@ async fn a_session_reused_across_topics_never_serves_another_topics_records() {
 /// not show (see `second_page_is_served_from_the_previous_pages_leftovers`),
 /// which costs no correctness because it is just memory.
 #[tokio::test]
-async fn a_page_always_builds_its_own_consumer_and_never_inherits_one() {
-    use arne::message::fetch::consumer_mint_count;
+async fn a_second_page_opens_no_new_connection() {
     use futures_util::StreamExt;
 
     let bootstrap = start_kafka().await;
@@ -3648,6 +3694,7 @@ async fn a_page_always_builds_its_own_consumer_and_never_inherits_one() {
     produce_at_many(&bootstrap, topic, 0, &records).await;
 
     let state = state_for(&bootstrap, vec![cluster_cfg("freshconsumer", &bootstrap)]);
+    let handle = state.registry.get("freshconsumer").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
@@ -3675,7 +3722,7 @@ async fn a_page_always_builds_its_own_consumer_and_never_inherits_one() {
         .and_then(|d| d["cursor"].as_str().map(str::to_string))
         .expect("a resume cursor");
 
-    let before = consumer_mint_count(topic);
+    let before = handle.read_pool.connections_opened();
     let encoded = urlencoding::encode(&cursor);
     let second = read_page(format!(
         "http://{addr}/api/clusters/freshconsumer/topics/{topic}/timeline?direction=back&limit=20&cursor={encoded}"
@@ -3687,9 +3734,9 @@ async fn a_page_always_builds_its_own_consumer_and_never_inherits_one() {
         "the second page is complete"
     );
     assert_eq!(
-        consumer_mint_count(topic) - before,
-        1,
-        "the second page must build its own consumer rather than inherit the first page's"
+        handle.read_pool.connections_opened() - before,
+        0,
+        "the second page rides the first page's connections"
     );
 }
 
@@ -3777,8 +3824,8 @@ async fn second_page_is_served_from_the_previous_pages_leftovers() {
 /// during a long fetch instead of going silent for the whole chunk
 /// (owner ruling 2026-08-25, real-cluster slowness).
 #[tokio::test]
-async fn fetch_session_reports_cumulative_progress_while_fetching() {
-    use arne::message::fetch::FetchSession;
+async fn fetch_windows_reports_cumulative_progress_while_fetching() {
+    use arne::kafka::fetch::fetch_windows;
     use arne::message::range::PartitionRange;
 
     let bootstrap = start_kafka().await;
@@ -3789,28 +3836,24 @@ async fn fetch_session_reports_cumulative_progress_while_fetching() {
         .collect();
     produce_at_many(&bootstrap, topic, 0, &records).await;
 
-    let cfg = cluster_cfg("test", &bootstrap);
-    let seen = tokio::task::spawn_blocking(move || {
-        let session = FetchSession::new(&cfg, "fetch-live-progress-topic").unwrap();
-        let cancelled = std::sync::atomic::AtomicBool::new(false);
-        let range = PartitionRange {
-            partition: 0,
-            start: 0,
-            end: 300,
-        };
-        let mut seen: Vec<u64> = Vec::new();
-        session
-            .fetch_ranges(
-                "fetch-live-progress-topic",
-                std::slice::from_ref(&range),
-                usize::MAX,
-                &std::collections::HashSet::new(),
-                &cancelled,
-                &mut |n| seen.push(n),
-            )
-            .unwrap();
-        seen
-    })
+    let state = state_for(&bootstrap, vec![]);
+    let handle = handle_of(&state);
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let range = PartitionRange {
+        partition: 0,
+        start: 0,
+        end: 300,
+    };
+    let mut seen: Vec<u64> = Vec::new();
+    fetch_windows(
+        &handle.read_pool,
+        "test",
+        topic,
+        std::slice::from_ref(&range),
+        usize::MAX,
+        &cancelled,
+        &mut |n| seen.push(n),
+    )
     .await
     .unwrap();
 
@@ -3826,40 +3869,32 @@ async fn fetch_session_reports_cumulative_progress_while_fetching() {
     );
 }
 
-/// A fetch the broker REFUSES (here: a topic that doesn't exist; on real
-/// clusters: an ACL denial) must end immediately with the refusal named —
-/// not poll in silence until the 10s deadline and then report "the cluster
-/// didn't return new records", blaming a timeout for a refusal
-/// (owner ruling 2026-08-25).
 #[tokio::test]
 async fn fetch_names_a_broker_refusal_immediately_instead_of_blaming_the_deadline() {
-    use arne::message::fetch::FetchSession;
+    use arne::kafka::fetch::fetch_windows;
     use arne::message::range::PartitionRange;
 
     let bootstrap = start_kafka().await;
-    let cfg = cluster_cfg("test", &bootstrap);
+    let state = state_for(&bootstrap, vec![]);
+    let handle = handle_of(&state);
     let started = std::time::Instant::now();
-    let err = tokio::task::spawn_blocking(move || {
-        let session = FetchSession::new(&cfg, "no-such-topic-anywhere").unwrap();
-        let cancelled = std::sync::atomic::AtomicBool::new(false);
-        let range = PartitionRange {
-            partition: 0,
-            start: 0,
-            end: 10,
-        };
-        session
-            .fetch_ranges(
-                "no-such-topic-anywhere",
-                std::slice::from_ref(&range),
-                10,
-                &std::collections::HashSet::new(),
-                &cancelled,
-                &mut |_| {},
-            )
-            .unwrap_err()
-    })
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let range = PartitionRange {
+        partition: 0,
+        start: 0,
+        end: 10,
+    };
+    let err = fetch_windows(
+        &handle.read_pool,
+        "test",
+        "no-such-topic-anywhere",
+        std::slice::from_ref(&range),
+        10,
+        &cancelled,
+        &mut |_| {},
+    )
     .await
-    .unwrap();
+    .unwrap_err();
 
     assert_eq!(err.code, "broker_refused");
     assert!(
@@ -3996,4 +4031,299 @@ async fn spa_fallback_serves_html_for_unknown_paths() {
         .unwrap()
         .to_string();
     assert!(ct.starts_with("text/html"), "got content-type {ct}");
+}
+
+#[tokio::test]
+async fn aborted_transaction_records_are_never_shown() {
+    let bootstrap = start_kafka().await;
+    let topic = "read-committed-topic";
+    create_topic(&bootstrap, topic, 1).await;
+    let (aborted, committed) = produce_aborted_then_committed(&bootstrap, topic).await;
+    let state = state_for(&bootstrap, vec![]);
+
+    let events = collect_sse(
+        app(state),
+        &format!(
+            "/api/clusters/test/topics/{topic}/timeline?direction=back&limit=100&anchor=latest"
+        ),
+        200,
+    )
+    .await;
+    let shown: Vec<String> = events
+        .iter()
+        .filter(|(n, _)| n == "match")
+        .map(|(_, m)| m["value"]["text"].as_str().unwrap().to_string())
+        .collect();
+
+    let mut expected = committed.clone();
+    expected.reverse();
+    assert_eq!(shown, expected, "only committed records, newest first");
+    for v in &aborted {
+        assert!(!shown.contains(v), "an aborted record leaked: {v}");
+    }
+    let (_, end) = events
+        .iter()
+        .find(|(n, _)| n == "page_end")
+        .unwrap()
+        .clone();
+    assert_eq!(end["exhausted"], true, "the page covered the whole topic");
+}
+
+#[tokio::test]
+async fn log_append_time_topic_shows_the_brokers_append_time() {
+    let bootstrap = start_kafka().await;
+    let topic = "log-append-time-topic";
+    create_topic_with_config(
+        &bootstrap,
+        topic,
+        1,
+        &[("message.timestamp.type", "LogAppendTime")],
+    )
+    .await;
+    let producer_claimed_ts = 1_000i64;
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    produce_at(&bootstrap, topic, 0, "k", "v", producer_claimed_ts).await;
+    let state = state_for(&bootstrap, vec![]);
+
+    let events = collect_sse(
+        app(state),
+        &format!(
+            "/api/clusters/test/topics/{topic}/timeline?direction=back&limit=10&anchor=latest"
+        ),
+        50,
+    )
+    .await;
+    let (_, m) = events
+        .iter()
+        .find(|(n, _)| n == "match")
+        .expect("one record");
+    let ts = m["timestamp_ms"].as_i64().unwrap();
+    assert!(
+        ts >= before - 60_000,
+        "append time, not the producer's claim of {producer_claimed_ts}: got {ts}"
+    );
+    assert_ne!(ts, producer_claimed_ts);
+}
+
+#[tokio::test]
+async fn headers_keep_their_wire_order() {
+    let bootstrap = start_kafka().await;
+    let topic = "headers-order-topic";
+    create_topic(&bootstrap, topic, 1).await;
+    produce_with_headers(
+        &bootstrap,
+        topic,
+        "k",
+        "v",
+        &[("zeta", b"1"), ("alpha", b"2"), ("mid", b"3")],
+    )
+    .await;
+    let state = state_for(&bootstrap, vec![]);
+
+    let events = collect_sse(
+        app(state),
+        &format!(
+            "/api/clusters/test/topics/{topic}/timeline?direction=back&limit=10&anchor=latest"
+        ),
+        50,
+    )
+    .await;
+    let (_, m) = events
+        .iter()
+        .find(|(n, _)| n == "match")
+        .expect("one record");
+    let keys: Vec<&str> = m["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["zeta", "alpha", "mid"]);
+}
+
+#[tokio::test]
+async fn read_pool_fetches_at_an_exact_offset_and_reuses_its_connection() {
+    use arne::kafka::pool::{OffsetSpec, PartitionReader, ReadPool};
+    let bootstrap = start_kafka().await;
+    let topic = "pool-exact-offset-topic";
+    create_topic(&bootstrap, topic, 2).await;
+    let recs: Vec<(String, String, i64)> = (0..50)
+        .map(|i| (format!("k{i}"), format!("v{i}"), 1_000 + i))
+        .collect();
+    produce_at_many(&bootstrap, topic, 1, &recs).await;
+
+    let stats = std::sync::Arc::new(arne::cluster::call_stats::CallStats::default());
+    let pool = ReadPool::new(cluster_cfg("test", &bootstrap), stats.clone());
+
+    let bounds = pool
+        .offsets(topic, &[(1, OffsetSpec::Earliest), (1, OffsetSpec::Latest)])
+        .await
+        .unwrap();
+    assert_eq!(bounds, vec![(1, 0), (1, 50)]);
+
+    let first = pool.fetch(topic, 1, 40, 4 * 1024 * 1024, 0).await.unwrap();
+    assert_eq!(first.records.first().map(|r| r.offset), Some(40));
+    assert_eq!(first.high_watermark, 50);
+    assert!(first.records.iter().all(|r| r.partition == 1));
+
+    let opened = pool.connections_opened();
+    let second = pool.fetch(topic, 1, 45, 4 * 1024 * 1024, 0).await.unwrap();
+    assert_eq!(
+        second.records.iter().map(|r| r.offset).collect::<Vec<_>>(),
+        (45..50).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        pool.connections_opened(),
+        opened,
+        "the second fetch rides the same connection"
+    );
+
+    let by_ts = pool
+        .offsets(topic, &[(1, OffsetSpec::Timestamp(1_010))])
+        .await
+        .unwrap();
+    assert_eq!(by_ts, vec![(1, 10)]);
+
+    let report = stats.report();
+    assert!(report.totals.get("Fetch").copied().unwrap_or(0) >= 2);
+    assert!(report.totals.get("ListOffsets").copied().unwrap_or(0) >= 2);
+}
+
+#[tokio::test]
+async fn read_pool_reconnects_after_the_broker_closes_its_connection() {
+    use arne::kafka::pool::{PartitionReader, ReadPool};
+    let bootstrap = start_kafka().await;
+    let topic = "pool-reconnect-topic";
+    create_topic(&bootstrap, topic, 1).await;
+    produce(&bootstrap, topic, 3).await;
+    let stats = std::sync::Arc::new(arne::cluster::call_stats::CallStats::default());
+    let pool = ReadPool::new(cluster_cfg("test", &bootstrap), stats);
+    pool.fetch(topic, 0, 0, 1 << 20, 0).await.unwrap();
+    let opened = pool.connections_opened();
+    pool.close_all_connections_for_test();
+    let again = pool.fetch(topic, 0, 0, 1 << 20, 0).await.unwrap();
+    assert_eq!(again.records.len(), 3);
+    assert_eq!(
+        pool.connections_opened(),
+        opened + 1,
+        "one reconnect, no more"
+    );
+}
+
+#[tokio::test]
+async fn read_pool_drops_idle_connections_and_reopens_on_demand() {
+    use arne::kafka::pool::{PartitionReader, ReadPool};
+    let bootstrap = start_kafka().await;
+    let topic = "pool-idle-topic";
+    create_topic(&bootstrap, topic, 1).await;
+    produce(&bootstrap, topic, 1).await;
+    let stats = std::sync::Arc::new(arne::cluster::call_stats::CallStats::default());
+    let pool = ReadPool::new(cluster_cfg("test", &bootstrap), stats)
+        .idle_ttl(std::time::Duration::from_millis(200));
+    pool.fetch(topic, 0, 0, 1 << 20, 0).await.unwrap();
+    assert!(pool.live_connections() > 0);
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert_eq!(pool.live_connections(), 0, "idle connections are closed");
+    pool.fetch(topic, 0, 0, 1 << 20, 0).await.unwrap();
+    assert!(pool.live_connections() > 0);
+}
+
+#[tokio::test]
+async fn read_pool_names_an_unknown_topic_immediately() {
+    use arne::kafka::pool::{PartitionReader, ReadPool};
+    let bootstrap = start_kafka().await;
+    let stats = std::sync::Arc::new(arne::cluster::call_stats::CallStats::default());
+    let pool = ReadPool::new(cluster_cfg("test", &bootstrap), stats);
+    let started = std::time::Instant::now();
+    let err = pool
+        .fetch("no-such-topic-anywhere", 0, 0, 1 << 20, 0)
+        .await
+        .unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(
+        matches!(
+            err,
+            arne::kafka::ReadError::Protocol(kafka_protocol::ResponseError::UnknownTopicOrPartition)
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cluster_nobody_reads_holds_no_read_connections() {
+    let bootstrap = start_kafka().await;
+    let state = state_for(&bootstrap, vec![]);
+    let handle = handle_of(&state);
+    let _ = get_json(app(state.clone()), "/api/clusters/test/topics").await;
+    let _ = get_json(app(state.clone()), "/api/clusters/test/overview").await;
+    assert_eq!(
+        handle.read_pool.connections_opened(),
+        0,
+        "admin pages never touch the read pool"
+    );
+    assert_eq!(handle.read_pool.live_connections(), 0);
+}
+
+#[tokio::test]
+async fn a_page_more_than_four_mebibytes_below_the_head_is_still_fully_read() {
+    let bootstrap = start_kafka().await;
+    let topic = "big-records-topic";
+    create_topic(&bootstrap, topic, 1).await;
+    let big = "x".repeat(900 * 1024);
+    for i in 0..6i64 {
+        produce_at(&bootstrap, topic, 0, &format!("k{i}"), &big, 1_000 + i).await;
+    }
+    let state = state_for(&bootstrap, vec![]);
+    let started = std::time::Instant::now();
+    let events = collect_sse(
+        app(state),
+        &format!("/api/clusters/test/topics/{topic}/timeline?direction=back&limit=6&anchor=latest"),
+        100,
+    )
+    .await;
+    let offsets: Vec<i64> = events
+        .iter()
+        .filter(|(n, _)| n == "match")
+        .map(|(_, m)| m["offset"].as_i64().unwrap())
+        .collect();
+    assert_eq!(offsets, (0..6).rev().collect::<Vec<_>>(), "every record, newest first");
+    let (_, end) = events.iter().find(|(n, _)| n == "page_end").unwrap().clone();
+    assert_eq!(end["exhausted"], true);
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "took {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn a_cold_page_of_a_wide_topic_connects_once_per_broker_and_asks_metadata_once() {
+    use arne::kafka::pool::{PartitionReader, ReadPool};
+    let bootstrap = start_kafka().await;
+    let topic = "pool-cold-wide-topic";
+    create_topic(&bootstrap, topic, 3).await;
+    for p in 0..3 {
+        produce_at(&bootstrap, topic, p, "k", "v", 1_000).await;
+    }
+    let stats = std::sync::Arc::new(arne::cluster::call_stats::CallStats::default());
+    let pool = ReadPool::new(cluster_cfg("test", &bootstrap), stats.clone());
+    let fetches = (0..3).map(|p| pool.fetch(topic, p, 0, 1 << 20, 0));
+    for r in futures_util::future::join_all(fetches).await {
+        assert_eq!(r.unwrap().records.len(), 1);
+    }
+    assert_eq!(pool.connections_opened(), 2, "one bootstrap connection plus the single broker");
+    assert_eq!(stats.report().totals.get("Metadata").copied().unwrap_or(0), 1);
+}
+
+#[tokio::test]
+async fn a_bootstrap_list_falls_through_to_a_reachable_address() {
+    use arne::kafka::pool::{PartitionReader, ReadPool};
+    let bootstrap = start_kafka().await;
+    let topic = "pool-bootstrap-list-topic";
+    create_topic(&bootstrap, topic, 1).await;
+    produce(&bootstrap, topic, 2).await;
+    let stats = std::sync::Arc::new(arne::cluster::call_stats::CallStats::default());
+    let cfg = cluster_cfg("test", &format!("127.0.0.1:1,{bootstrap}"));
+    let pool = ReadPool::new(cfg, stats);
+    let got = pool.fetch(topic, 0, 0, 1 << 20, 0).await.unwrap();
+    assert_eq!(got.records.len(), 2);
 }

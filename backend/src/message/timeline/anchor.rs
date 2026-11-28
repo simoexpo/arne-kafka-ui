@@ -1,6 +1,5 @@
 use crate::cluster::{ADMIN_TIMEOUT, ClusterHandle};
 use crate::error::{self, ApiError};
-use crate::message::fetch;
 
 use super::cursor::Direction;
 
@@ -188,13 +187,15 @@ pub fn resolve_positions_blocking(
             // partition at that instant, the same way a timestamp anchor
             // would.
             if direction == Direction::Forward {
-                let anchor_ts = fetch::fetch_one_record_blocking(
-                    &handle.config,
-                    topic,
-                    partition,
-                    offset,
-                )?
-                .and_then(|r| r.timestamp_ms)
+                let anchor_ts = tokio::runtime::Handle::current()
+                    .block_on(crate::kafka::fetch::fetch_one(
+                        &handle.read_pool,
+                        &handle.name,
+                        topic,
+                        partition,
+                        offset,
+                    ))?
+                    .and_then(|r| r.timestamp_ms)
                 .ok_or_else(|| {
                     ApiError::bad_request(format!(
                         "no message with a timestamp at partition {partition} offset {offset}"
