@@ -83,6 +83,7 @@ export function Sidebar({ cluster, clusters, active, error, version }: {
         <div className="flex items-center gap-2 text-sm font-medium">
           <HealthDot
             status={clusters.find((c) => c.name === cluster)?.status}
+            error={clusters.find((c) => c.name === cluster)?.error}
             asOf={clusters.find((c) => c.name === cluster)?.as_of}
           />
           {cluster}
@@ -100,7 +101,7 @@ export function Sidebar({ cluster, clusters, active, error, version }: {
                 params={{ cluster: c.name }}
                 className="flex items-center gap-2 rounded px-1 py-0.5 text-sm text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900"
               >
-                <HealthDot status={c.status} asOf={c.as_of} />
+                <HealthDot status={c.status} error={c.error} asOf={c.as_of} />
                 {c.name}
               </Link>
             ))}
@@ -156,15 +157,18 @@ function ClustersFailure({ error }: { error: unknown }) {
   )
 }
 
-function HealthDot({ status, asOf }: { status?: ClusterHealth['status']; asOf?: number }) {
+function HealthDot({ status, error, asOf }: { status?: ClusterHealth['status']; error?: string | null; asOf?: number }) {
   const color = status === 'healthy' ? 'bg-emerald-500' : status === 'unreachable' ? 'bg-red-500' : 'bg-zinc-400'
   // The reading may be served from the backend's cache — its tooltip states
-  // when it was sampled instead of implying it is from this instant.
+  // when it was sampled instead of implying it is from this instant. A
+  // healthy dot can still carry an error: one missed probe, which the
+  // backend reports on the last good reading rather than painting red.
+  const reason = error ? `${status === 'healthy' ? ', ' : ': '}${error}` : ''
   const sampled = asOf != null ? ` — sampled ${new Date(asOf).toISOString().slice(11, 19)}` : ''
   return (
     <span
       data-testid="health-dot"
-      title={`${status ?? 'unknown'}${sampled}`}
+      title={`${status ?? 'unknown'}${reason}${sampled}`}
       className={`inline-block h-2 w-2 rounded-full ${color}`}
     />
   )

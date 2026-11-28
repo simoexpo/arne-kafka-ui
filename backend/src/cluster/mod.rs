@@ -162,6 +162,17 @@ pub struct ClusterHealth {
     pub authorized_operations: Option<Vec<String>>,
 }
 
+impl ClusterHealth {
+    fn unreachable(error: String) -> Self {
+        ClusterHealth {
+            status: HealthStatus::Unreachable,
+            broker_count: None,
+            error: Some(error),
+            authorized_operations: None,
+        }
+    }
+}
+
 impl ClusterHandle {
     pub fn connect(config: ClusterConfig) -> KafkaResult<Self> {
         let cc = build_client_config(&config);
@@ -376,21 +387,35 @@ impl ClusterHandle {
                     authorized_operations: described.authorized_operations,
                 }
             }
-            Err(e) => match self.note_shared_failure_and_maybe_recover() {
-                // A fresh client reached the cluster the resident one could not.
-                Some(brokers) => ClusterHealth {
-                    status: HealthStatus::Healthy,
-                    broker_count: Some(brokers),
-                    error: None,
-                    authorized_operations: None,
-                },
-                None => ClusterHealth {
-                    status: HealthStatus::Unreachable,
-                    broker_count: None,
-                    error: Some(e.message),
-                    authorized_operations: None,
-                },
-            },
+            Err(e) => {
+                tracing::warn!(cluster = %self.name, error = %e.message, "health probe missed");
+                let misses = self.record_shared_failure();
+                // One miss after a healthy reading is a slow round trip until
+                // proven otherwise: the reading stands, with the miss on it.
+                if misses < RECOVERY_THRESHOLD {
+                    let last_good = self
+                        .health_snapshot
+                        .any_with_ts()
+                        .filter(|(last, _)| last.status == HealthStatus::Healthy);
+                    return match last_good {
+                        Some((last, _)) => ClusterHealth {
+                            error: Some(format!("last probe missed: {}", e.message)),
+                            ..last
+                        },
+                        None => ClusterHealth::unreachable(e.message),
+                    };
+                }
+                match self.try_recover() {
+                    // A fresh client reached the cluster the resident one could not.
+                    Some(brokers) => ClusterHealth {
+                        status: HealthStatus::Healthy,
+                        broker_count: Some(brokers),
+                        error: None,
+                        authorized_operations: None,
+                    },
+                    None => ClusterHealth::unreachable(e.message),
+                }
+            }
         }
     }
 
@@ -408,18 +433,6 @@ impl ClusterHandle {
 
     pub(crate) fn reset_shared_failures(&self) {
         self.health_failures.store(0, Ordering::SeqCst);
-    }
-
-    /// A shared-client operation failed: count it and, at the threshold, probe
-    /// whether a freshly built client can reach the cluster — healing if so.
-    /// Returns the fresh broker count only on a real heal. Blocking (the probe
-    /// does network I/O); call only from blocking contexts.
-    pub(crate) fn note_shared_failure_and_maybe_recover(&self) -> Option<usize> {
-        if self.record_shared_failure() >= RECOVERY_THRESHOLD {
-            self.try_recover()
-        } else {
-            None
-        }
     }
 
     /// The resident client keeps failing; find out whether the path itself is
@@ -635,6 +648,56 @@ mod tests {
         assert_eq!(handle.record_shared_failure(), 1);
     }
 
+    /// Owner ruling 2026-11-04: one missed probe must not paint a cluster red
+    /// that answered a moment ago — the dot was flashing on single slow round
+    /// trips. The last healthy reading stands, with the miss stated on it.
+    #[test]
+    fn a_first_missed_probe_keeps_the_last_healthy_reading_and_says_so() {
+        let handle =
+            ClusterHandle::connect(base_with_bootstrap("127.0.0.1:1")).expect("lazy create");
+        handle.health_snapshot.put(
+            ClusterHealth {
+                status: HealthStatus::Healthy,
+                broker_count: Some(3),
+                error: None,
+                authorized_operations: None,
+            },
+            crate::util::now_ms(),
+        );
+        let health = handle.health_blocking();
+        assert_eq!(health.status, HealthStatus::Healthy);
+        assert_eq!(health.broker_count, Some(3));
+        let error = health.error.expect("the miss is stated, never hidden");
+        assert!(error.starts_with("last probe missed: "), "{error}");
+        assert_eq!(
+            handle
+                .health_failures
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    /// The second consecutive miss is the real signal: reconnect is tried and,
+    /// failing that, the cluster is unreachable — a 20s reaction, not 10s.
+    #[test]
+    fn a_second_missed_probe_is_unreachable() {
+        let handle =
+            ClusterHandle::connect(base_with_bootstrap("127.0.0.1:1")).expect("lazy create");
+        handle.health_snapshot.put(
+            ClusterHealth {
+                status: HealthStatus::Healthy,
+                broker_count: Some(3),
+                error: None,
+                authorized_operations: None,
+            },
+            crate::util::now_ms(),
+        );
+        handle.record_shared_failure();
+        let health = handle.health_blocking();
+        assert_eq!(health.status, HealthStatus::Unreachable);
+        assert_eq!(health.broker_count, None);
+    }
+
     #[test]
     fn shared_failures_probe_only_at_threshold() {
         // config points at a dead endpoint: probes can never heal, so the only
@@ -644,22 +707,11 @@ mod tests {
             ClusterHandle::connect(base_with_bootstrap("127.0.0.1:1")).expect("lazy create");
         let before = handle.consumer();
         // below threshold: counted, no heal
-        assert_eq!(handle.note_shared_failure_and_maybe_recover(), None);
-        assert_eq!(
-            handle
-                .health_failures
-                .load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        assert_eq!(handle.record_shared_failure(), 1);
         // at threshold: probe runs (bounded by HEALTH_TIMEOUT), fails against the
         // dead endpoint, stays honest — no swap, guard released
-        assert_eq!(handle.note_shared_failure_and_maybe_recover(), None);
-        assert_eq!(
-            handle
-                .health_failures
-                .load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
+        assert_eq!(handle.record_shared_failure(), RECOVERY_THRESHOLD);
+        assert_eq!(handle.try_recover(), None);
         assert!(
             !handle
                 .probe_in_flight

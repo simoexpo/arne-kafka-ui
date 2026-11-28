@@ -27,6 +27,19 @@ describe('Sidebar', () => {
     expect(screen.getByRole('link', { name: /topics/i })).toHaveAttribute('data-status', 'active')
   })
 
+  it('a health dot explains a missed probe or an outage in its tooltip, so a flash can be read', async () => {
+    const clusters = [
+      { name: 'prod', status: 'healthy', broker_count: 3, error: 'last probe missed: describe cluster timed out', bootstrap: 'b:9092', sasl: null, editable: false, as_of: Date.UTC(2026, 10, 4, 14, 20, 3) } as const,
+      { name: 'dead', status: 'unreachable', broker_count: null, error: 'describe cluster timed out', bootstrap: 'b:9092', sasl: null, editable: false, as_of: Date.UTC(2026, 10, 4, 14, 20, 3) } as const,
+    ]
+    await renderWithRouter(<Sidebar cluster="prod" clusters={clusters} active="topics" />, { initialPath: '/c/prod/topics' })
+    const dots = screen.getAllByTestId('health-dot')
+    expect(dots[1]).toHaveClass('bg-red-500')
+    expect(dots[1]).toHaveAttribute('title', 'unreachable: describe cluster timed out — sampled 14:20:03')
+    expect(dots[0]).toHaveClass('bg-emerald-500')
+    expect(dots[0]).toHaveAttribute('title', 'healthy, last probe missed: describe cluster timed out — sampled 14:20:03')
+  })
+
   it('a health dot states when its reading was sampled — the backend may serve it from cache', async () => {
     const sampled = [
       { name: 'prod', status: 'healthy', broker_count: 3, error: null, bootstrap: 'b:9092', sasl: null, editable: false, as_of: Date.UTC(2026, 7, 25, 10, 30, 5) } as const,
