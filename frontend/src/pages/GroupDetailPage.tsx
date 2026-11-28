@@ -24,6 +24,9 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
   const rows = detail.data?.partitions ?? []
   const topicNames = [...new Set(rows.map((p) => p.topic))].sort()
   const topics = topicNames.length
+  const [selectedTopic, setSelectedTopic] = useState<string | null>(null)
+  const followedTopic = selectedTopic !== null && topicNames.includes(selectedTopic) ? selectedTopic : null
+  const followedRows = followedTopic === null ? rows : rows.filter((p) => p.topic === followedTopic)
   // Partitions it commits on, including the ones whose head we could not read.
   const partitionCount = rows.length + (detail.data?.unreadable_partitions ?? 0)
   const members = [...(detail.data?.members ?? [])].sort((a, b) => a.client_id.localeCompare(b.client_id))
@@ -140,6 +143,19 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
       <Panel
         title="Partition lag"
         className="flex min-h-0 flex-1 flex-col"
+        action={
+          topics > 1 && (
+            <select
+              aria-label="follow topic"
+              value={followedTopic ?? ''}
+              onChange={(e) => setSelectedTopic(e.target.value === '' ? null : e.target.value)}
+              className="max-w-[50%] rounded border border-zinc-300 bg-transparent px-2 py-1 font-mono text-sm dark:border-zinc-700"
+            >
+              <option value="">all topics</option>
+              {topicNames.map((t) => <option key={t} value={t}>{t}</option>)}
+            </select>
+          )
+        }
         error={detail.error}
         loading={detail.isPending}
         hasData={detail.data !== undefined}
@@ -157,7 +173,7 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
               </tr>
             </thead>
             <tbody>
-              {detail.data?.partitions.map((p) => (
+              {followedRows.map((p) => (
                 <tr
                   key={`${p.topic}-${p.partition}`}
                   data-testid="partition-row"

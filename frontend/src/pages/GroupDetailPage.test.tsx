@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { screen, within } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { renderWithRouter } from '../test/utils'
 import { GroupDetailView } from './GroupDetailPage'
@@ -313,6 +313,67 @@ describe('GroupDetailView', () => {
     expect(writeText).toHaveBeenCalledWith('billing')
     // the state is disclosed as one of the group's own figures
     expect(screen.getByTestId('stat-status')).toHaveTextContent('Stable')
+  })
+
+  const rowTopics = () => screen.getAllByTestId('partition-row').map((r) => r.querySelector('td')?.textContent)
+
+  it('shows every topic until one is followed, then only that topic', async () => {
+    vi.mocked(client.getGroupDetail).mockResolvedValue(detail())
+    await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
+    const follow = await screen.findByLabelText('follow topic')
+    expect(follow).toHaveValue('')
+    expect(within(follow).getAllByRole('option').map((o) => o.textContent)).toEqual(['all topics', 'orders', 'users'])
+    expect(rowTopics()).toEqual(['orders', 'orders', 'users'])
+
+    await userEvent.selectOptions(follow, 'orders')
+    expect(rowTopics()).toEqual(['orders', 'orders'])
+
+    await userEvent.selectOptions(follow, '')
+    expect(rowTopics()).toEqual(['orders', 'orders', 'users'])
+  })
+
+  it('following a topic leaves the group card describing the whole group', async () => {
+    vi.mocked(client.getGroupDetail).mockResolvedValue(detail())
+    await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
+    await userEvent.selectOptions(await screen.findByLabelText('follow topic'), 'users')
+    expect(screen.getByTestId('stat-topics')).toHaveTextContent('2')
+    expect(screen.getByTestId('stat-partitions')).toHaveTextContent('3')
+    expect(screen.getByTestId('stat-total lag')).toHaveTextContent('9')
+  })
+
+  it('the follow-topic dropdown is as large as the reset dialog\'s topic dropdown', async () => {
+    vi.mocked(client.getGroupDetail).mockResolvedValue(detail())
+    await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
+    const follow = await screen.findByLabelText('follow topic')
+    expect(follow).toHaveClass('px-2', 'py-1', 'text-sm')
+    expect(follow).not.toHaveClass('text-xs')
+  })
+
+  it('offers no topic to follow when the group consumes a single one', async () => {
+    vi.mocked(client.getGroupDetail).mockResolvedValue(detail({
+      partitions: [{ topic: 'orders', partition: 0, committed_offset: 35, end_offset: 42, lag: 7 }],
+    }))
+    await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
+    await screen.findAllByTestId('partition-row')
+    expect(screen.queryByLabelText('follow topic')).not.toBeInTheDocument()
+  })
+
+  it('shows every topic again when the followed one leaves the group', async () => {
+    vi.mocked(client.getGroupDetail).mockResolvedValue(detail({
+      partitions: [
+        { topic: 'orders', partition: 0, committed_offset: 35, end_offset: 42, lag: 7 },
+        { topic: 'payments', partition: 0, committed_offset: 1, end_offset: 1, lag: 0 },
+        { topic: 'users', partition: 0, committed_offset: 5, end_offset: 5, lag: 0 },
+      ],
+    }))
+    const { queryClient } = await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
+    await userEvent.selectOptions(await screen.findByLabelText('follow topic'), 'payments')
+    expect(rowTopics()).toEqual(['payments'])
+
+    vi.mocked(client.getGroupDetail).mockResolvedValue(detail())
+    await queryClient.invalidateQueries({ queryKey: ['group', 'prod', 'billing'] })
+    await waitFor(() => expect(rowTopics()).toEqual(['orders', 'orders', 'users']))
+    expect(screen.getByLabelText('follow topic')).toHaveValue('')
   })
 
   it('renders 404 error inline', async () => {
