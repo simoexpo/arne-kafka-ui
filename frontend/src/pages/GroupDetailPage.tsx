@@ -108,15 +108,15 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
         </Panel>
       </div>
       <Panel title="Partition lag" error={detail.error} loading={detail.isPending} hasData={detail.data !== undefined}>
-        <table className="w-full table-fixed text-left font-mono text-sm">
+        <table className="w-full table-fixed break-all text-left font-mono text-sm">
           <thead className="text-xs text-zinc-500">
             <tr>
-              <th className="w-[26%] py-1">topic</th>
-              <th className="w-[11%]">partition</th>
-              <th className="w-[16%]">committed</th>
-              <th className="w-[16%]">end</th>
-              <th className="w-[11%]">lag</th>
-              <th className="w-[20%]">owner</th>
+              <th className="py-1">topic</th>
+              <th className="w-20">partition</th>
+              <th className="w-28">committed</th>
+              <th className="w-28">end</th>
+              <th className="w-28">lag</th>
+              <th className="w-[22%]">owner</th>
             </tr>
           </thead>
           <tbody>

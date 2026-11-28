@@ -212,10 +212,26 @@ describe('GroupDetailView', () => {
     await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
     const table = (await screen.findAllByTestId('partition-row'))[0].closest('table')!
     expect(table.className).toMatch(/table-fixed/)
-    const widths = [...table.querySelectorAll('thead th')].map((th) => th.className.match(/w-\[\d+%\]/)?.[0])
-    expect(widths.every(Boolean)).toBe(true)
+    const widths = [...table.querySelectorAll('thead th')].map((th) => th.className.match(/\bw-\S+/)?.[0])
+    // partition, committed, end and lag are numbers of a known maximum size
+    // (offsets in the billions), so they get a fixed width each; the topic
+    // name has no bound and takes whatever is left
+    expect(widths[0]).toBeUndefined()
+    expect(widths.slice(1, 5).every(Boolean)).toBe(true)
     // the two offsets hold the same kind of value, so they get the same room
     expect(widths[2]).toBe(widths[3])
+    // a partition number is far shorter than an offset
+    expect(widths[1]).not.toBe(widths[2])
+  })
+
+  it('a topic name longer than its column wraps instead of running under the next column', async () => {
+    const long = 'DEV.ACME.Shop.BaseEntities.SomeVeryLongTopicNameThatNeverEnds.v1'
+    const d = detail()
+    d.partitions = [{ ...d.partitions[0], topic: long }]
+    vi.mocked(client.getGroupDetail).mockResolvedValue(d)
+    await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
+    const table = (await screen.findAllByTestId('partition-row'))[0].closest('table')!
+    expect(table.className).toMatch(/break-all/)
   })
 
   it('shows members and per-partition lag', async () => {
