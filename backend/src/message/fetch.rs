@@ -36,6 +36,24 @@ pub fn fetch_call_count(topic: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Per-topic count of `BaseConsumer` builds for message fetching — distinct
+/// from `FETCH_CALLS` (broker round trips): one page makes a fetch call per
+/// chunk but must pay the consumer's connection/TLS/SASL setup only once.
+/// Read only by tests.
+static CONSUMER_MINTS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn record_consumer_mint(topic: &str) {
+    let mints = CONSUMER_MINTS.get_or_init(|| Mutex::new(HashMap::new()));
+    *mints.lock().unwrap().entry(topic.to_string()).or_insert(0) += 1;
+}
+
+pub fn consumer_mint_count(topic: &str) -> u64 {
+    CONSUMER_MINTS
+        .get()
+        .and_then(|m| m.lock().unwrap().get(topic).copied())
+        .unwrap_or(0)
+}
+
 /// Hard wall-clock bound on one `fetch_ranges_blocking` call — unrelated to
 /// `cluster::ADMIN_TIMEOUT` (same value today, coincidentally); this one
 /// bounds a single poll loop's real time, not one Kafka admin RPC.
@@ -167,85 +185,135 @@ pub fn fetch_ranges_blocking(
     cap: usize,
     cancelled: &AtomicBool,
 ) -> Result<FetchOutcome, ApiError> {
-    // A partition whose requested range is already empty (start >= end —
-    // e.g. an offset beyond the high watermark) has nothing to fetch and is
-    // trivially complete: there's no ambiguity about what's in an empty
-    // range.
-    let trivially_complete: HashSet<i32> = ranges
-        .iter()
-        .filter(|r| r.start >= r.end)
-        .map(|r| r.partition)
-        .collect();
-    // Ranges with start >= end have nothing to fetch — drop them before
-    // assigning so the poll loop's `done` map only tracks partitions that
-    // can actually terminate.
-    let ranges: Vec<PartitionRange> = ranges.iter().filter(|r| r.start < r.end).cloned().collect();
-    if ranges.is_empty() {
-        return Ok(FetchOutcome {
-            records: Vec::new(),
-            complete: trivially_complete,
-        });
-    }
-    record_fetch_call(topic);
-    let consumer: BaseConsumer = build_client_config(cfg)
-        .set("group.id", throwaway_group_id("fetch"))
-        .set("enable.auto.commit", "false")
-        .set("enable.partition.eof", "true")
-        .create()
-        .map_err(|e| crate::error::from_kafka(&cfg.name, "create fetch consumer", &e))?;
-    let mut tpl = TopicPartitionList::new();
-    for r in &ranges {
-        tpl.add_partition_offset(topic, r.partition, Offset::Offset(r.start))
-            .map_err(|e| crate::error::from_kafka(&cfg.name, "assign partition offsets", &e))?;
-    }
-    consumer
-        .assign(&tpl)
-        .map_err(|e| crate::error::from_kafka(&cfg.name, "assign partitions", &e))?;
+    FetchSession::new(cfg, topic)?.fetch_ranges(topic, ranges, cap, cancelled, &mut |_| {})
+}
 
-    let targets: HashMap<i32, i64> = ranges.iter().map(|r| (r.partition, r.end)).collect();
-    let mut done: HashMap<i32, bool> = ranges.iter().map(|r| (r.partition, false)).collect();
-    let mut out = Vec::new();
-    let deadline = Instant::now() + FETCH_DEADLINE;
+/// One fetch consumer, reusable across many `fetch_ranges` calls. A page's
+/// scan is many chunks; the consumer's connection/TLS/SASL setup is
+/// milliseconds on a LAN but seconds over a WAN, so it is paid ONCE here —
+/// at session creation — and every chunk after the first rides the warm
+/// connections. `assign` replaces the assignment (and purges the previous
+/// one's queues) on each call, so consecutive windows never bleed into each
+/// other; the per-record window guard below is the belt to that braces.
+pub struct FetchSession {
+    consumer: BaseConsumer,
+    cluster: String,
+}
 
-    while done.values().any(|d| !d)
-        && Instant::now() < deadline
-        && out.len() < cap
-        // Honor the caller's cancellation flag, so a client-disconnect
-        // (CancelOnDrop) actually stops an in-flight timeline scan instead
-        // of only ever being read by whoever built the `Arc` and nothing
-        // else.
-        && !cancelled.load(Ordering::SeqCst)
-    {
-        match consumer.poll(Duration::from_millis(200)) {
-            Some(Ok(msg)) => {
-                let p = msg.partition();
-                let end = targets[&p];
-                if msg.offset() >= end {
-                    done.insert(p, true);
-                    continue;
-                }
-                let offset = msg.offset();
-                out.push(RawRecord::from_borrowed(&msg));
-                if offset + 1 >= end {
-                    done.insert(p, true);
-                }
-            }
-            Some(Err(rdkafka::error::KafkaError::PartitionEOF(p))) => {
-                done.insert(p, true);
-            }
-            Some(Err(_)) | None => {} // transient; deadline bounds us
+impl FetchSession {
+    pub fn new(cfg: &ClusterConfig, topic: &str) -> Result<Self, ApiError> {
+        record_consumer_mint(topic);
+        let consumer: BaseConsumer = build_client_config(cfg)
+            .set("group.id", throwaway_group_id("fetch"))
+            .set("enable.auto.commit", "false")
+            .set("enable.partition.eof", "true")
+            .create()
+            .map_err(|e| crate::error::from_kafka(&cfg.name, "create fetch consumer", &e))?;
+        Ok(Self {
+            consumer,
+            cluster: cfg.name.clone(),
+        })
+    }
+
+    /// One bounded scan over `ranges` — see the free function's doc comment
+    /// for the four stop conditions and completeness semantics; they are
+    /// unchanged. `on_fetched` is called with the cumulative record count
+    /// after every delivered record, so a caller can narrate a long fetch
+    /// while it is still on the wire (the caller owns any throttling).
+    pub fn fetch_ranges(
+        &self,
+        topic: &str,
+        ranges: &[PartitionRange],
+        cap: usize,
+        cancelled: &AtomicBool,
+        on_fetched: &mut dyn FnMut(u64),
+    ) -> Result<FetchOutcome, ApiError> {
+        // A partition whose requested range is already empty (start >= end —
+        // e.g. an offset beyond the high watermark) has nothing to fetch and
+        // is trivially complete: there's no ambiguity about what's in an
+        // empty range.
+        let trivially_complete: HashSet<i32> = ranges
+            .iter()
+            .filter(|r| r.start >= r.end)
+            .map(|r| r.partition)
+            .collect();
+        // Ranges with start >= end have nothing to fetch — drop them before
+        // assigning so the poll loop's `done` map only tracks partitions
+        // that can actually terminate.
+        let ranges: Vec<PartitionRange> =
+            ranges.iter().filter(|r| r.start < r.end).cloned().collect();
+        if ranges.is_empty() {
+            return Ok(FetchOutcome {
+                records: Vec::new(),
+                complete: trivially_complete,
+            });
         }
+        record_fetch_call(topic);
+        let mut tpl = TopicPartitionList::new();
+        for r in &ranges {
+            tpl.add_partition_offset(topic, r.partition, Offset::Offset(r.start))
+                .map_err(|e| {
+                    crate::error::from_kafka(&self.cluster, "assign partition offsets", &e)
+                })?;
+        }
+        self.consumer
+            .assign(&tpl)
+            .map_err(|e| crate::error::from_kafka(&self.cluster, "assign partitions", &e))?;
+
+        let starts: HashMap<i32, i64> = ranges.iter().map(|r| (r.partition, r.start)).collect();
+        let targets: HashMap<i32, i64> = ranges.iter().map(|r| (r.partition, r.end)).collect();
+        let mut done: HashMap<i32, bool> = ranges.iter().map(|r| (r.partition, false)).collect();
+        let mut out = Vec::new();
+        let deadline = Instant::now() + FETCH_DEADLINE;
+
+        while done.values().any(|d| !d)
+            && Instant::now() < deadline
+            && out.len() < cap
+            // Honor the caller's cancellation flag, so a client-disconnect
+            // (CancelOnDrop) actually stops an in-flight timeline scan
+            // instead of only ever being read by whoever built the `Arc`
+            // and nothing else.
+            && !cancelled.load(Ordering::SeqCst)
+        {
+            match self.consumer.poll(Duration::from_millis(200)) {
+                Some(Ok(msg)) => {
+                    let p = msg.partition();
+                    // Belt to `assign`'s queue purge: a record below this
+                    // call's own window can only be a leftover from an
+                    // earlier assignment — drop it, never deliver or let it
+                    // steer completion.
+                    if msg.offset() < starts[&p] {
+                        continue;
+                    }
+                    let end = targets[&p];
+                    if msg.offset() >= end {
+                        done.insert(p, true);
+                        continue;
+                    }
+                    let offset = msg.offset();
+                    out.push(RawRecord::from_borrowed(&msg));
+                    on_fetched(out.len() as u64);
+                    if offset + 1 >= end {
+                        done.insert(p, true);
+                    }
+                }
+                Some(Err(rdkafka::error::KafkaError::PartitionEOF(p))) => {
+                    done.insert(p, true);
+                }
+                Some(Err(_)) | None => {} // transient; deadline bounds us
+            }
+        }
+        let mut complete: HashSet<i32> = done
+            .into_iter()
+            .filter(|&(_, d)| d)
+            .map(|(p, _)| p)
+            .collect();
+        complete.extend(trivially_complete);
+        Ok(FetchOutcome {
+            records: out,
+            complete,
+        })
     }
-    let mut complete: HashSet<i32> = done
-        .into_iter()
-        .filter(|&(_, d)| d)
-        .map(|(p, _)| p)
-        .collect();
-    complete.extend(trivially_complete);
-    Ok(FetchOutcome {
-        records: out,
-        complete,
-    })
 }
 
 /// Fetches exactly one record at `(partition, offset)` — a bounded,

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::cluster::ClusterHandle;
@@ -68,6 +69,31 @@ fn mid_chunk_progress(total_scanned: u64, records_popped_this_chunk: u64) -> Opt
     (records_popped_this_chunk > 0 && records_popped_this_chunk.is_multiple_of(PROGRESS_INTERVAL))
         .then_some(total_scanned + records_popped_this_chunk)
 }
+
+/// Progress flows from two producers with different bases — the fetch loop
+/// (records received so far) and the merge loop (records popped plus prior
+/// chunks' offset-based charge) — and the two counts legitimately disagree
+/// (untrusted partial streams are truncated before merging, budget charges
+/// count holes). Every emission funnels through one page-scoped gauge so a
+/// reader never sees the scanned number go backwards.
+///
+/// `gauge_advance`: the throttled paths — report `candidate` only if it
+/// raises the maximum, `None` otherwise (nothing new to say).
+fn gauge_advance(last: &AtomicU64, candidate: u64) -> Option<u64> {
+    let prev = last.fetch_max(candidate, Ordering::SeqCst);
+    (candidate > prev).then_some(candidate)
+}
+
+/// `gauge_settle`: a chunk's closing emission — always answers (it carries
+/// the fresh match count) with the monotone maximum of what's been shown.
+fn gauge_settle(last: &AtomicU64, candidate: u64) -> u64 {
+    last.fetch_max(candidate, Ordering::SeqCst).max(candidate)
+}
+
+/// How often the fetch loop's own progress reaches the client while a chunk
+/// is still on the wire — the cadence of "the scan is alive" during the
+/// silent part of a chunk, not a data-freshness knob.
+const FETCH_PROGRESS_INTERVAL: Duration = Duration::from_millis(400);
 
 /// One page request's parameters, bundled so `run_page` takes a single named
 /// struct instead of a long positional argument list. `handle` and `topic`
@@ -141,22 +167,68 @@ fn plan_chunk_windows(
 /// nothing reads. A `spawn_blocking` join failure surfaces as an `ApiError`
 /// like any other fetch failure.
 async fn scan_chunk(
-    handle: &ClusterHandle,
+    session: fetch::FetchSession,
     topic: &str,
     windows: Vec<PartitionRange>,
     cancelled: &Arc<AtomicBool>,
-) -> Result<(fetch::FetchOutcome, Vec<PartitionRange>), ApiError> {
-    let cfg = handle.config.clone();
+    live: LiveProgress,
+) -> Result<
+    (
+        fetch::FetchSession,
+        fetch::FetchOutcome,
+        Vec<PartitionRange>,
+    ),
+    ApiError,
+> {
     let topic = topic.to_string();
     let task_windows = windows.clone();
     let task_cancelled = cancelled.clone();
-    let outcome = tokio::task::spawn_blocking(move || -> Result<fetch::FetchOutcome, ApiError> {
-        let cap = range::total(&task_windows) as usize;
-        fetch::fetch_ranges_blocking(&cfg, &topic, &task_windows, cap, &task_cancelled)
-    })
+    let (session, outcome) = tokio::task::spawn_blocking(
+        move || -> Result<(fetch::FetchSession, fetch::FetchOutcome), ApiError> {
+            let cap = range::total(&task_windows) as usize;
+            // The fetch's own live progress: while the chunk is still on the
+            // wire, report records received so far (through the page gauge,
+            // so it can never contradict the merge's own numbers), at most
+            // once per FETCH_PROGRESS_INTERVAL. A send failure is ignored
+            // here — the chunk loop's cancellation check owns "client gone".
+            let mut last_emit = Instant::now();
+            let mut on_fetched = |fetched: u64| {
+                if last_emit.elapsed() < FETCH_PROGRESS_INTERVAL {
+                    return;
+                }
+                last_emit = Instant::now();
+                if let Some(scanned) = gauge_advance(&live.gauge, live.base_scanned + fetched) {
+                    let _ = live.tx.blocking_send(TimelineEvent::Progress {
+                        scanned,
+                        matches: live.base_matches,
+                        budget: live.budget,
+                    });
+                }
+            };
+            let outcome = session.fetch_ranges(
+                &topic,
+                &task_windows,
+                cap,
+                &task_cancelled,
+                &mut on_fetched,
+            )?;
+            Ok((session, outcome))
+        },
+    )
     .await
     .unwrap_or_else(|join_err| Err(ApiError::task_join(join_err)))?;
-    Ok((outcome, windows))
+    Ok((session, outcome, windows))
+}
+
+/// What the fetch loop needs to narrate a chunk while it's in flight: the
+/// page's event channel, its monotonic gauge, and the totals committed
+/// before this chunk started (the fetch adds its own running count on top).
+struct LiveProgress {
+    tx: mpsc::Sender<TimelineEvent>,
+    gauge: Arc<AtomicU64>,
+    base_scanned: u64,
+    base_matches: u64,
+    budget: u64,
 }
 
 /// Builds each partition's adjacent-first, trust-gated record stream from
@@ -239,6 +311,7 @@ struct MergeChunkArgs<'a> {
     total_matches: u64,
     total_scanned: u64,
     budget: u64,
+    gauge: &'a AtomicU64,
 }
 
 /// Repeatedly takes the head record `merge_prefers` picks across every
@@ -266,6 +339,7 @@ async fn merge_chunk_records(
         total_matches,
         total_scanned,
         budget,
+        gauge,
     } = args;
     let mut taken_min: Vec<Option<i64>> = vec![None; streams.len()];
     let mut taken_max: Vec<Option<i64>> = vec![None; streams.len()];
@@ -310,6 +384,7 @@ async fn merge_chunk_records(
 
         records_popped_this_chunk += 1;
         if let Some(scanned) = mid_chunk_progress(total_scanned, records_popped_this_chunk)
+            .and_then(|c| gauge_advance(gauge, c))
             && tx
                 .send(TimelineEvent::Progress {
                     scanned,
@@ -428,6 +503,7 @@ async fn emit_chunk(
     total_scanned: u64,
     total_matches: u64,
     budget: u64,
+    gauge: &AtomicU64,
 ) -> bool {
     for m in chunk_display_order(matches, direction) {
         if tx.send(TimelineEvent::Match(Box::new(m))).await.is_err() {
@@ -435,7 +511,7 @@ async fn emit_chunk(
         }
     }
     tx.send(TimelineEvent::Progress {
-        scanned: total_scanned,
+        scanned: gauge_settle(gauge, total_scanned),
         matches: total_matches,
         budget,
     })
@@ -495,6 +571,27 @@ pub fn run_page(
         let limit_u64 = limit as u64;
         let budget = budget.max(1);
 
+        // One fetch consumer for the WHOLE page: its connection/TLS/SASL
+        // setup is milliseconds locally but seconds over a WAN, and a scan
+        // is many chunks — paying it per chunk is what made real-cluster
+        // pages crawl (owner ruling 2026-08-25).
+        let session = {
+            let cfg = handle.config.clone();
+            let topic = topic.clone();
+            tokio::task::spawn_blocking(move || fetch::FetchSession::new(&cfg, &topic))
+                .await
+                .unwrap_or_else(|join_err| Err(ApiError::task_join(join_err)))
+        };
+        let mut session = match session {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx.send(e.into()).await;
+                return;
+            }
+        };
+        // The page's one monotonic progress gauge (see `gauge_advance`).
+        let gauge = Arc::new(AtomicU64::new(0));
+
         let mut total_matches: u64 = 0;
         let mut total_scanned: u64 = 0;
         let mut chunk_index: u64 = 0;
@@ -536,13 +633,24 @@ pub fn run_page(
                 break;
             }
 
-            let (outcome, windows) = match scan_chunk(&handle, &topic, windows, &cancelled).await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let _ = tx.send(e.into()).await;
-                    return;
-                }
+            let live = LiveProgress {
+                tx: tx.clone(),
+                gauge: gauge.clone(),
+                base_scanned: total_scanned,
+                base_matches: total_matches,
+                budget,
             };
+            let (outcome, windows) =
+                match scan_chunk(session, &topic, windows, &cancelled, live).await {
+                    Ok((back, outcome, windows)) => {
+                        session = back;
+                        (outcome, windows)
+                    }
+                    Err(e) => {
+                        let _ = tx.send(e.into()).await;
+                        return;
+                    }
+                };
 
             let (mut streams, is_complete) =
                 select_partition_streams(outcome.records, &windows, &outcome.complete, direction);
@@ -555,6 +663,7 @@ pub fn run_page(
                 total_matches,
                 total_scanned,
                 budget,
+                gauge: &gauge,
             };
             let Some(taken) = merge_chunk_records(&mut streams, merge_args, &tx).await else {
                 return; // client gone mid-chunk
@@ -599,6 +708,7 @@ pub fn run_page(
                 total_scanned,
                 total_matches,
                 budget,
+                &gauge,
             )
             .await
             {
@@ -630,6 +740,42 @@ pub fn run_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Progress now flows from two producers with different bases — the
+    /// fetch loop (records received so far) and the merge loop (records
+    /// popped plus prior chunks' offset-based charge). The two counts can
+    /// disagree (untrusted partial streams get truncated before merging), so
+    /// every emission funnels through one monotonic gauge: a reader must
+    /// never see the scanned number go backwards.
+    #[test]
+    fn progress_gauge_only_reports_strictly_increasing_values() {
+        let last = AtomicU64::new(0);
+        assert_eq!(gauge_advance(&last, 2_000), Some(2_000));
+        assert_eq!(gauge_advance(&last, 2_000), None, "repeat is suppressed");
+        assert_eq!(
+            gauge_advance(&last, 1_500),
+            None,
+            "regression is suppressed"
+        );
+        assert_eq!(gauge_advance(&last, 2_001), Some(2_001));
+    }
+
+    /// A chunk's closing progress always emits (it carries the fresh match
+    /// count), but its scanned value is clamped to the gauge's maximum so a
+    /// truncated merge can't publish a smaller number than the fetch loop
+    /// already reported.
+    #[test]
+    fn progress_gauge_settle_never_goes_backwards_but_always_answers() {
+        let last = AtomicU64::new(0);
+        assert_eq!(gauge_advance(&last, 5_000), Some(5_000));
+        assert_eq!(
+            gauge_settle(&last, 4_200),
+            5_000,
+            "clamped up to what was already shown"
+        );
+        assert_eq!(gauge_settle(&last, 6_000), 6_000);
+        assert_eq!(gauge_advance(&last, 5_500), None, "settle raised the floor");
+    }
 
     /// Two mid-chunk progress emissions in the SAME chunk must report
     /// strictly increasing `scanned` values. The trap this pins: a counter

@@ -3104,6 +3104,143 @@ async fn timeline_scan_stops_on_client_disconnect() {
     );
 }
 
+/// Owner ruling 2026-08-25 (real-cluster slowness): one page pays the fetch
+/// consumer's connection/TLS/SASL setup ONCE, however many chunks its scan
+/// takes — over a WAN that setup is seconds per chunk, and it used to be
+/// paid per chunk. `fetch_call_count` (round trips) must still grow per
+/// chunk; `consumer_mint_count` (consumer builds) must grow by exactly one.
+#[tokio::test]
+async fn timeline_page_reuses_one_consumer_across_chunks() {
+    use arne::message::fetch::{consumer_mint_count, fetch_call_count};
+    use futures_util::StreamExt;
+    use rdkafka::producer::{FutureProducer, FutureRecord};
+
+    let bootstrap = start_kafka().await;
+    let topic = "tl-one-consumer-topic";
+    create_topic(&bootstrap, topic, 1).await;
+    // 12k records: at CHUNK_SPAN=5000 per chunk this filtered scan needs 3
+    // chunks (5000+5000+2000), so reuse vs re-mint is observable.
+    let producer: FutureProducer = rdkafka::ClientConfig::new()
+        .set("bootstrap.servers", &bootstrap)
+        .create()
+        .unwrap();
+    for batch in (0..12_000i64).collect::<Vec<_>>().chunks(1000) {
+        let sends = batch.iter().map(|i| {
+            let producer = producer.clone();
+            let key = format!("k{i}");
+            let value = format!("noise-{i}");
+            let ts = 6_000 + i;
+            async move {
+                producer
+                    .send(
+                        FutureRecord::to(topic)
+                            .key(&key)
+                            .payload(&value)
+                            .partition(0)
+                            .timestamp(ts),
+                        std::time::Duration::from_secs(10),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        futures_util::future::join_all(sends).await;
+    }
+
+    let mut state = state_for(&bootstrap, vec![]);
+    state.limits = Arc::new(Limits {
+        timeline_scan_budget: 12_000,
+        ..(*state.limits).clone()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+
+    let calls_before = fetch_call_count(topic);
+    let mints_before = consumer_mint_count(topic);
+    let res = reqwest::get(format!(
+        "http://{addr}/api/clusters/test/topics/{topic}/timeline?direction=back&limit=100&anchor=latest&filter=contains&q=never-matches-anything"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    // Drain the whole stream so the page truly ran to its end.
+    let mut stream = res.bytes_stream();
+    let mut body = String::new();
+    while let Some(chunk) = stream.next().await {
+        body.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+    }
+    assert!(
+        body.contains("event: page_end"),
+        "scan must complete: {body}"
+    );
+
+    let calls = fetch_call_count(topic) - calls_before;
+    let mints = consumer_mint_count(topic) - mints_before;
+    assert!(
+        calls >= 2,
+        "sanity: this page must take multiple chunks, got {calls} fetch calls"
+    );
+    assert_eq!(
+        mints, 1,
+        "one page must build exactly one fetch consumer, got {mints} across {calls} chunks"
+    );
+}
+
+/// The fetch loop narrates a chunk while it is still on the wire: the
+/// `on_fetched` hook gets the CUMULATIVE record count after every delivered
+/// record — that live count is what lets the timeline report progress
+/// during a long fetch instead of going silent for the whole chunk
+/// (owner ruling 2026-08-25, real-cluster slowness).
+#[tokio::test]
+async fn fetch_session_reports_cumulative_progress_while_fetching() {
+    use arne::message::fetch::FetchSession;
+    use arne::message::range::PartitionRange;
+
+    let bootstrap = start_kafka().await;
+    let topic = "fetch-live-progress-topic";
+    create_topic(&bootstrap, topic, 1).await;
+    let records: Vec<(String, String, i64)> = (0..300i64)
+        .map(|i| (format!("k{i}"), format!("v-{i}"), 7_000 + i))
+        .collect();
+    produce_at_many(&bootstrap, topic, 0, &records).await;
+
+    let cfg = cluster_cfg("test", &bootstrap);
+    let seen = tokio::task::spawn_blocking(move || {
+        let session = FetchSession::new(&cfg, "fetch-live-progress-topic").unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let range = PartitionRange {
+            partition: 0,
+            start: 0,
+            end: 300,
+        };
+        let mut seen: Vec<u64> = Vec::new();
+        session
+            .fetch_ranges(
+                "fetch-live-progress-topic",
+                std::slice::from_ref(&range),
+                usize::MAX,
+                &cancelled,
+                &mut |n| seen.push(n),
+            )
+            .unwrap();
+        seen
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        seen.len(),
+        300,
+        "one cumulative report per delivered record"
+    );
+    assert_eq!(*seen.last().unwrap(), 300);
+    assert!(
+        seen.windows(2).all(|w| w[0] < w[1]),
+        "cumulative, strictly increasing"
+    );
+}
+
 /// The messages-timeline design supersedes both `/messages` (browse) and
 /// `/search` — "both DELETED — one code path wins" (the timeline). Neither
 /// route exists in the router any more. Owner ruling (I3): an unknown path
