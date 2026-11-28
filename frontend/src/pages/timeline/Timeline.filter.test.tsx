@@ -6,6 +6,7 @@ import * as sse from '../../api/sse'
 import type { MessageOut, SseErrorData } from '../../api/types'
 import { encodeCursor } from '../../lib/timelineCursor'
 import { Timeline } from './Timeline'
+import { MATCH_FLUSH_MS } from './useTimelinePage'
 
 // Task 3: see the identical helper in Timeline.test.tsx — the sliding-window
 // store decodes every non-null cursor as a real per-partition position map,
@@ -355,6 +356,24 @@ describe('Timeline filter box', () => {
     await emit(idx, 'page_end', { cursor: null, exhausted: true })
     expect(totalRowsHeight()).toBe(26 * 40)
     expect(screen.getByText('p0·125')).toBeInTheDocument()
+  })
+
+  it('a single match in a sparse search shows within a fraction of a second, while the scan is still running', async () => {
+    mockTail()
+    await mountAndSettleInitial()
+
+    typeFilter('value:needle')
+    await settle()
+    const idx = FakeEventSource.instances.length - 1
+    await emit(idx, 'match', mk(7))
+    await settle(MATCH_FLUSH_MS)
+
+    expect(totalRowsHeight()).toBe(40)
+    expect(screen.getByText('p0·7')).toBeInTheDocument()
+    expect(FakeEventSource.instances[idx].closed).toBe(false)
+
+    await emit(idx, 'page_end', { cursor: null, exhausted: true })
+    expect(totalRowsHeight()).toBe(40)
   })
 
   // M2 (continued): cancelling drops the overlay (honest — nothing was

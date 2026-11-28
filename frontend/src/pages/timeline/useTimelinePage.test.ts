@@ -2,7 +2,7 @@ import { act, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FakeEventSource } from '../../test/fake-event-source'
 import { ApiError } from '../../api/client'
-import { useTimelinePage } from './useTimelinePage'
+import { MATCH_FLUSH_MS, useTimelinePage } from './useTimelinePage'
 import type { MessageOut } from '../../api/types'
 
 beforeEach(() => FakeEventSource.install())
@@ -29,7 +29,32 @@ describe('useTimelinePage', () => {
     expect(result.current.state.loading).toBe(true)
   })
 
-  it('delivers matches to onMatches at page_end when under the batch threshold', () => {
+  it('shows a sparse match within the flush interval, without waiting for page_end', () => {
+    vi.useFakeTimers()
+    try {
+      const { result } = renderHook(() => useTimelinePage('prod', 'orders'))
+      const onMatches = vi.fn()
+      act(() => {
+        result.current.loadPage({ direction: 'back', limit: 100, anchor: 'latest' }, onMatches)
+      })
+      const es = FakeEventSource.instances[0]
+      act(() => {
+        es.emit('match', mk(1))
+        es.emit('match', mk(2))
+      })
+      expect(onMatches).not.toHaveBeenCalled()
+      act(() => {
+        vi.advanceTimersByTime(MATCH_FLUSH_MS)
+      })
+      expect(onMatches).toHaveBeenCalledTimes(1)
+      expect(onMatches.mock.calls[0][0].map((m: MessageOut) => m.offset)).toEqual([1, 2])
+      expect(result.current.state.loading).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a progress event delivers the matches held so far', () => {
     const { result } = renderHook(() => useTimelinePage('prod', 'orders'))
     const onMatches = vi.fn()
     act(() => {
@@ -38,15 +63,78 @@ describe('useTimelinePage', () => {
     const es = FakeEventSource.instances[0]
     act(() => {
       es.emit('match', mk(1))
-      es.emit('match', mk(2))
-    })
-    expect(onMatches).not.toHaveBeenCalled()
-    act(() => {
-      es.emit('page_end', { cursor: 'c', exhausted: false })
+      es.emit('progress', { scanned: 2000, matches: 1, budget: 250000 })
     })
     expect(onMatches).toHaveBeenCalledTimes(1)
-    expect(onMatches.mock.calls[0][0].map((m: MessageOut) => m.offset)).toEqual([1, 2])
-    expect(result.current.state.loading).toBe(false)
+    expect(onMatches.mock.calls[0][0].map((m: MessageOut) => m.offset)).toEqual([1])
+  })
+
+  it('page_end still delivers whatever is held, and nothing arrives after it', () => {
+    vi.useFakeTimers()
+    try {
+      const { result } = renderHook(() => useTimelinePage('prod', 'orders'))
+      const onMatches = vi.fn()
+      act(() => {
+        result.current.loadPage({ direction: 'back', limit: 100, anchor: 'latest' }, onMatches)
+      })
+      const es = FakeEventSource.instances[0]
+      act(() => {
+        es.emit('match', mk(1))
+        es.emit('page_end', { cursor: 'c', exhausted: false })
+      })
+      expect(onMatches).toHaveBeenCalledTimes(1)
+      act(() => {
+        vi.advanceTimersByTime(MATCH_FLUSH_MS * 5)
+      })
+      expect(onMatches).toHaveBeenCalledTimes(1)
+      expect(result.current.state.loading).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('matches held by a superseded page never reach its caller', () => {
+    vi.useFakeTimers()
+    try {
+      const { result } = renderHook(() => useTimelinePage('prod', 'orders'))
+      const first = vi.fn()
+      const second = vi.fn()
+      act(() => {
+        result.current.loadPage({ direction: 'back', limit: 100, anchor: 'latest' }, first)
+      })
+      act(() => {
+        FakeEventSource.instances[0].emit('match', mk(1))
+      })
+      act(() => {
+        result.current.loadPage({ direction: 'back', limit: 100, anchor: 'latest' }, second)
+      })
+      act(() => {
+        vi.advanceTimersByTime(MATCH_FLUSH_MS * 5)
+      })
+      expect(first).not.toHaveBeenCalled()
+      expect(second).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('no held match is delivered after unmount', () => {
+    vi.useFakeTimers()
+    try {
+      const { result, unmount } = renderHook(() => useTimelinePage('prod', 'orders'))
+      const onMatches = vi.fn()
+      act(() => {
+        result.current.loadPage({ direction: 'back', limit: 100, anchor: 'latest' }, onMatches)
+      })
+      act(() => {
+        FakeEventSource.instances[0].emit('match', mk(1))
+      })
+      unmount()
+      vi.advanceTimersByTime(MATCH_FLUSH_MS * 5)
+      expect(onMatches).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('flushes automatically at 25 matches, and again at page_end for the remainder', () => {

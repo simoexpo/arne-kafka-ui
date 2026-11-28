@@ -4,15 +4,12 @@ import { timelinePage } from '../../api/sse'
 import type { TimelinePageParams, TimelineProgress } from '../../api/sse'
 import type { MessageOut } from '../../api/types'
 
-// Deliver matches in batches rather than one state/callback trip per
-// message: a filtered scan (or a deep 'back' page) can emit hundreds of
-// matches in a burst, and re-rendering per-message would thrash the
-// virtualized list for no visible benefit. We don't need per-animation-frame
-// scheduling (overkill for a single page load) — a simple fixed-size
-// threshold bounds the worst case (at most BATCH_SIZE - 1 renders "wasted"
-// on partial batches) while the final partial batch always flushes at the
-// terminal event (page_end/error), so nothing is ever silently held back.
+// Matches reach the caller in batches, not one render per message: a burst
+// flushes every BATCH_SIZE, and a sparse search flushes on the next
+// progress event or after MATCH_FLUSH_MS, so a found match shows while the
+// scan is still running instead of when it ends.
 const BATCH_SIZE = 25
+export const MATCH_FLUSH_MS = 200
 
 interface TimelineState {
   loading: boolean
@@ -73,9 +70,16 @@ export function useTimelinePage(cluster: string, topic: string): UseTimelinePage
   // alone isn't a sufficient guard against a superseded stream's events
   // reaching state.
   const generationRef = useRef(0)
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const clearFlushTimer = useCallback(() => {
+    if (flushTimerRef.current !== null) clearTimeout(flushTimerRef.current)
+    flushTimerRef.current = null
+  }, [])
 
   const cancel = useCallback(() => {
     generationRef.current += 1
+    clearFlushTimer()
     handleRef.current?.close()
     handleRef.current = null
     // A bare cancel (unlike reset()) is meant to stop an in-flight page
@@ -88,7 +92,7 @@ export function useTimelinePage(cluster: string, topic: string): UseTimelinePage
     // — but `loading` staying stuck true would still be a lie about this
     // hook's own state.)
     setState((prev) => (prev.loading ? { ...prev, loading: false } : prev))
-  }, [])
+  }, [clearFlushTimer])
 
   // Unmount cleanup: never leave a stream open past the component's life.
   useEffect(() => cancel, [cancel])
@@ -108,14 +112,23 @@ export function useTimelinePage(cluster: string, topic: string): UseTimelinePage
       // was running, terminal event or not.
       handleRef.current?.close()
       handleRef.current = null
+      clearFlushTimer()
       const myGen = ++generationRef.current
 
       let batch: MessageOut[] = []
       const flush = () => {
+        clearFlushTimer()
         if (batch.length === 0) return
         const delivered = batch
         batch = []
         onMatches(delivered)
+      }
+      const flushSoon = () => {
+        if (flushTimerRef.current !== null) return
+        flushTimerRef.current = setTimeout(() => {
+          flushTimerRef.current = null
+          if (generationRef.current === myGen) flush()
+        }, MATCH_FLUSH_MS)
       }
 
       // Anchor jumps (and fresh cursor pages) must clear stale exhaustion
@@ -135,10 +148,12 @@ export function useTimelinePage(cluster: string, topic: string): UseTimelinePage
           if (generationRef.current !== myGen) return
           batch.push(m)
           if (batch.length >= BATCH_SIZE) flush()
+          else flushSoon()
         },
         onProgress: (p) => {
           if (generationRef.current !== myGen) return
           setState((prev) => ({ ...prev, progress: p }))
+          flush()
         },
         onPageEnd: (cursor, exhausted) => {
           if (generationRef.current !== myGen) return
@@ -204,7 +219,7 @@ export function useTimelinePage(cluster: string, topic: string): UseTimelinePage
       })
       handleRef.current = handle
     },
-    [cluster, topic],
+    [cluster, topic, clearFlushTimer],
   )
 
   return { loadPage, state, cancel, reset }
