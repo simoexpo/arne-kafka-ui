@@ -21,7 +21,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 pub const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
-pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Wide enough for an idle connection to be rebuilt first (TCP + TLS + SASL
+/// over the WAN), which a 2s budget was not: the remote clusters then missed
+/// about one probe in 300 while perfectly healthy (measured 2026-11-05).
+pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// A watermark this old is useless to every caller, so it is not worth
 /// remembering: the head has moved on.
 pub const WATERMARK_HORIZON_MS: i64 = 60_000;
@@ -377,7 +380,14 @@ impl ClusterHandle {
     /// probe-by-probe, below the shared snapshot.
     #[doc(hidden)]
     pub fn health_blocking(&self) -> ClusterHealth {
-        match ffi::describe_cluster_blocking(self, HEALTH_TIMEOUT) {
+        self.probe_health(HEALTH_TIMEOUT)
+    }
+
+    /// The budget is a parameter so a test against a dead endpoint, which
+    /// always waits the whole of it, can keep the suite fast.
+    #[doc(hidden)]
+    pub fn probe_health(&self, timeout: Duration) -> ClusterHealth {
+        match ffi::describe_cluster_blocking(self, timeout) {
             Ok(described) => {
                 self.reset_shared_failures();
                 ClusterHealth {
@@ -402,10 +412,10 @@ impl ClusterHandle {
                             error: Some(format!("last probe missed: {}", e.message)),
                             ..last
                         },
-                        None => ClusterHealth::unreachable(e.message),
+                        None => self.paint_unreachable(e.message),
                     };
                 }
-                match self.try_recover() {
+                match self.try_recover(timeout) {
                     // A fresh client reached the cluster the resident one could not.
                     Some(brokers) => ClusterHealth {
                         status: HealthStatus::Healthy,
@@ -413,10 +423,17 @@ impl ClusterHandle {
                         error: None,
                         authorized_operations: None,
                     },
-                    None => ClusterHealth::unreachable(e.message),
+                    None => self.paint_unreachable(e.message),
                 }
             }
         }
+    }
+
+    /// The one line an operator greps for: the misses are logged one by one,
+    /// this is the moment they add up to a red dot.
+    fn paint_unreachable(&self, message: String) -> ClusterHealth {
+        tracing::warn!(cluster = %self.name, error = %message, "cluster unreachable");
+        ClusterHealth::unreachable(message)
     }
 
     /// Record one failed shared-client operation; returns the new consecutive
@@ -440,7 +457,7 @@ impl ClusterHandle {
     /// swap it in ONLY on a successful probe — so recovery can never mask a real
     /// outage. Single-flight; runs on the blocking pool (caller is inside
     /// spawn_blocking). Returns the fresh broker count when it healed.
-    fn try_recover(&self) -> Option<usize> {
+    fn try_recover(&self, timeout: Duration) -> Option<usize> {
         if self
             .probe_in_flight
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -461,7 +478,7 @@ impl ClusterHandle {
             ))
             .ok()?;
         let brokers = consumer
-            .fetch_metadata(None, HEALTH_TIMEOUT)
+            .fetch_metadata(None, timeout)
             .ok()?
             .brokers()
             .len();
@@ -577,7 +594,7 @@ mod tests {
             .probe_in_flight
             .store(true, std::sync::atomic::Ordering::SeqCst);
         // a probe already in flight => try_recover declines immediately
-        assert_eq!(handle.try_recover(), None);
+        assert_eq!(handle.try_recover(Duration::from_millis(300)), None);
     }
 
     /// Owner ruling 2026-08-25: `/api/clusters` must never block behind a
@@ -620,7 +637,7 @@ mod tests {
             ClusterHandle::connect(base_with_bootstrap("127.0.0.1:1")).expect("lazy create");
         let before = handle.consumer();
         assert_eq!(
-            handle.try_recover(),
+            handle.try_recover(Duration::from_millis(300)),
             None,
             "probe against a dead endpoint must not heal"
         );
@@ -664,7 +681,7 @@ mod tests {
             },
             crate::util::now_ms(),
         );
-        let health = handle.health_blocking();
+        let health = handle.probe_health(Duration::from_millis(300));
         assert_eq!(health.status, HealthStatus::Healthy);
         assert_eq!(health.broker_count, Some(3));
         let error = health.error.expect("the miss is stated, never hidden");
@@ -693,7 +710,7 @@ mod tests {
             crate::util::now_ms(),
         );
         handle.record_shared_failure();
-        let health = handle.health_blocking();
+        let health = handle.probe_health(Duration::from_millis(300));
         assert_eq!(health.status, HealthStatus::Unreachable);
         assert_eq!(health.broker_count, None);
     }
@@ -711,12 +728,93 @@ mod tests {
         // at threshold: probe runs (bounded by HEALTH_TIMEOUT), fails against the
         // dead endpoint, stays honest — no swap, guard released
         assert_eq!(handle.record_shared_failure(), RECOVERY_THRESHOLD);
-        assert_eq!(handle.try_recover(), None);
+        assert_eq!(handle.try_recover(Duration::from_millis(300)), None);
         assert!(
             !handle
                 .probe_in_flight
                 .load(std::sync::atomic::Ordering::SeqCst)
         );
         assert!(Arc::ptr_eq(&before, &handle.consumer()));
+    }
+
+    /// Owner ruling 2026-11-05: the remote clusters miss a 2s probe about once
+    /// in 300 polls, nearly always "waiting for controller: timed out" — a
+    /// connection closed for idleness being rebuilt (TCP + TLS + SASL over the
+    /// WAN) before the request can go out. The budget must cover that
+    /// handshake, or an idle cluster looks sick.
+    #[test]
+    fn the_health_probe_budget_covers_a_wan_reconnect_handshake() {
+        assert!(
+            HEALTH_TIMEOUT >= Duration::from_secs(5),
+            "a 2s budget painted idle-but-healthy clusters red: {HEALTH_TIMEOUT:?}"
+        );
+    }
+
+    /// The log only ever said "probe missed"; the reds had to be inferred from
+    /// the gaps between misses. The moment a cluster is painted unreachable is
+    /// the one line an operator greps for, so it is stated with its reason.
+    #[test]
+    fn painting_a_cluster_unreachable_is_logged_with_its_reason() {
+        let handle =
+            ClusterHandle::connect(base_with_bootstrap("127.0.0.1:1")).expect("lazy create");
+        handle.health_snapshot.put(
+            ClusterHealth {
+                status: HealthStatus::Healthy,
+                broker_count: Some(3),
+                error: None,
+                authorized_operations: None,
+            },
+            crate::util::now_ms(),
+        );
+        handle.record_shared_failure();
+        let log = capture_log(|| handle.probe_health(Duration::from_millis(300)));
+        let painted: Vec<&str> = log.lines().filter(|l| l.contains("cluster unreachable")).collect();
+        assert_eq!(painted.len(), 1, "exactly one red line:\n{log}");
+        assert!(painted[0].contains("cluster=a"), "{}", painted[0]);
+        assert!(painted[0].contains("error=describe cluster"), "{}", painted[0]);
+    }
+
+    /// Everything the closure logs, rendered as the binary would render it.
+    ///
+    /// One global subscriber for the whole test binary, writing to a sink the
+    /// capturing thread owns. A scoped subscriber cannot do this job under a
+    /// parallel suite: tracing caches each call site's interest the first
+    /// time any thread hits it, and a thread without the scoped subscriber
+    /// caches "never" — which then sticks for the thread that has it.
+    fn capture_log<T>(f: impl FnOnce() -> T) -> String {
+        thread_local! {
+            static SINK: std::cell::RefCell<Option<Arc<std::sync::Mutex<Vec<u8>>>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        struct ThreadSink;
+        impl std::io::Write for ThreadSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                SINK.with(|sink| {
+                    if let Some(bytes) = sink.borrow().as_ref() {
+                        bytes.lock().unwrap().extend_from_slice(buf);
+                    }
+                });
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(|| ThreadSink)
+                    .finish(),
+            )
+            .expect("the test binary installs exactly one subscriber");
+        });
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        SINK.with(|sink| *sink.borrow_mut() = Some(bytes.clone()));
+        f();
+        SINK.with(|sink| *sink.borrow_mut() = None);
+        let bytes = bytes.lock().unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 }
