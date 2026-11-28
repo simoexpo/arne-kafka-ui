@@ -68,6 +68,22 @@ impl AdminCall {
         }
     }
 
+    /// Ask the broker to report what the connecting principal may do on
+    /// what this call describes (KIP-430).
+    fn include_authorized_operations(&self, cluster: &str, what: &str) -> Result<(), ApiError> {
+        // SAFETY: setting an option on our own options handle; a returned
+        // error is owned and destroyed here.
+        unsafe {
+            let err = rd::rd_kafka_AdminOptions_set_include_authorized_operations(self.options, 1);
+            if !err.is_null() {
+                let detail = cstr_to_string(rd::rd_kafka_error_string(err));
+                rd::rd_kafka_error_destroy(err);
+                return Err(ApiError::kafka(cluster, format!("{what}: {detail}")));
+            }
+        }
+        Ok(())
+    }
+
     /// Blocks for this call's result event. The caller must read it before
     /// dropping the returned guard.
     fn wait(&self, timeout: Duration, cluster: &str, what: &str) -> Result<AdminEvent, ApiError> {
@@ -120,6 +136,10 @@ unsafe fn cstr_to_string(p: *const std::os::raw::c_char) -> String {
 pub struct ClusterDescription {
     pub brokers: Vec<(i32, String, i32)>,
     pub controller_id: Option<i32>,
+    /// What the connecting principal may do on the cluster, as the broker's
+    /// authorizer reports it (KIP-430); `None` when the broker has no
+    /// authorizer and so reports nothing.
+    pub authorized_operations: Option<Vec<String>>,
 }
 
 /// Brokers and controller WITHOUT the topic inventory: `fetch_metadata(None)`
@@ -135,6 +155,7 @@ pub fn describe_cluster_blocking(
         rd::rd_kafka_admin_op_t::RD_KAFKA_ADMIN_OP_DESCRIBECLUSTER,
         timeout,
     )?;
+    call.include_authorized_operations(&handle.name, "describe cluster")?;
     // SAFETY: issuing the call onto our own queue with our own options.
     unsafe { rd::rd_kafka_DescribeCluster(call.rk, call.options, call.queue) };
     let event = call.wait(timeout, &handle.name, "describe cluster")?;
@@ -167,9 +188,137 @@ pub fn describe_cluster_blocking(
             // -1 is librdkafka's "unknown controller"
             Some(rd::rd_kafka_Node_id(controller)).filter(|id| *id >= 0)
         };
+        let mut op_count = 0usize;
+        let ops = rd::rd_kafka_DescribeCluster_result_authorized_operations(result, &mut op_count);
+        let authorized_operations = operation_names(ops, op_count);
         Ok(ClusterDescription {
             brokers,
             controller_id,
+            authorized_operations,
+        })
+    }
+}
+
+/// SAFETY: `ops` must point at `count` operations, or be null (the broker
+/// reported none).
+unsafe fn operation_names(ops: *const rd::rd_kafka_AclOperation_t, count: usize) -> Option<Vec<String>> {
+    if ops.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees `count` readable elements.
+    unsafe {
+        Some(
+            (0..count)
+                .map(|i| cstr_to_string(rd::rd_kafka_AclOperation_name(*ops.add(i))))
+                .collect(),
+        )
+    }
+}
+
+/// SAFETY: `nodes` must point at `count` nodes.
+unsafe fn node_ids(nodes: *mut *const rd::rd_kafka_Node_t, count: usize) -> Vec<i32> {
+    // SAFETY: the caller guarantees `count` readable elements.
+    unsafe { (0..count).map(|i| rd::rd_kafka_Node_id(*nodes.add(i))).collect() }
+}
+
+#[derive(Debug)]
+pub struct PartitionDescription {
+    pub id: i32,
+    pub leader: i32,
+    pub replicas: Vec<i32>,
+    pub isr: Vec<i32>,
+}
+
+#[derive(Debug)]
+pub struct TopicDescription {
+    pub partitions: Vec<PartitionDescription>,
+    /// What the connecting principal may do on this topic, as the broker's
+    /// authorizer reports it; `None` when the broker reports nothing.
+    pub authorized_operations: Option<Vec<String>>,
+}
+
+/// One topic's partitions (leader, replicas, ISR) and the key's rights on it
+/// in one request — the same answer `fetch_metadata(Some(topic))` gave, plus
+/// the rights, for the same one call.
+pub fn describe_topic_blocking(
+    handle: &ClusterHandle,
+    topic: &str,
+    timeout: Duration,
+) -> Result<TopicDescription, ApiError> {
+    let call = AdminCall::new(
+        handle,
+        rd::rd_kafka_admin_op_t::RD_KAFKA_ADMIN_OP_DESCRIBETOPICS,
+        timeout,
+    )?;
+    call.include_authorized_operations(&handle.name, "describe topic")?;
+    let name = CString::new(topic).map_err(|_| {
+        ApiError::kafka(
+            &handle.name,
+            format!("topic name contains a NUL byte: {topic:?}"),
+        )
+    })?;
+    // SAFETY: one topic name, alive for the whole call; the collection is
+    // ours to destroy once the call is issued and answered; every pointer
+    // read out of the result is copied before the event drops.
+    unsafe {
+        let mut names = [name.as_ptr()];
+        let collection = rd::rd_kafka_TopicCollection_of_topic_names(names.as_mut_ptr(), 1);
+        rd::rd_kafka_DescribeTopics(call.rk, collection, call.options, call.queue);
+        let waited = call.wait(timeout, &handle.name, "describe topic");
+        rd::rd_kafka_TopicCollection_destroy(collection);
+        let event = waited?;
+        let result = rd::rd_kafka_event_DescribeTopics_result(event.0);
+        if result.is_null() {
+            return Err(ApiError::kafka(
+                &handle.name,
+                "describe topic: unexpected result type",
+            ));
+        }
+        let mut count = 0usize;
+        let topics = rd::rd_kafka_DescribeTopics_result_topics(result, &mut count);
+        if count == 0 {
+            return Err(ApiError::topic_not_found(&handle.name, topic));
+        }
+        let desc = *topics;
+        let err = rd::rd_kafka_TopicDescription_error(desc);
+        if !err.is_null() {
+            let code = rd::rd_kafka_error_code(err);
+            if code as i32 != rd::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR as i32 {
+                if code == rd::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART {
+                    return Err(ApiError::topic_not_found(&handle.name, topic));
+                }
+                let detail = cstr_to_string(rd::rd_kafka_error_string(err));
+                return Err(ApiError::kafka(
+                    &handle.name,
+                    format!("describe topic: {detail}"),
+                ));
+            }
+        }
+        let mut partition_count = 0usize;
+        let infos = rd::rd_kafka_TopicDescription_partitions(desc, &mut partition_count);
+        if partition_count == 0 {
+            return Err(ApiError::topic_not_found(&handle.name, topic));
+        }
+        let mut partitions = Vec::with_capacity(partition_count);
+        for i in 0..partition_count {
+            let info = *infos.add(i);
+            let leader = rd::rd_kafka_TopicPartitionInfo_leader(info);
+            let mut replica_count = 0usize;
+            let replicas = rd::rd_kafka_TopicPartitionInfo_replicas(info, &mut replica_count);
+            let mut isr_count = 0usize;
+            let isr = rd::rd_kafka_TopicPartitionInfo_isr(info, &mut isr_count);
+            partitions.push(PartitionDescription {
+                id: rd::rd_kafka_TopicPartitionInfo_partition(info),
+                leader: if leader.is_null() { -1 } else { rd::rd_kafka_Node_id(leader) },
+                replicas: node_ids(replicas, replica_count),
+                isr: node_ids(isr, isr_count),
+            });
+        }
+        let mut op_count = 0usize;
+        let ops = rd::rd_kafka_TopicDescription_authorized_operations(desc, &mut op_count);
+        Ok(TopicDescription {
+            partitions,
+            authorized_operations: operation_names(ops, op_count),
         })
     }
 }
@@ -423,6 +572,9 @@ pub struct GroupDescription {
     pub group_type: String,
     pub assignor: String,
     pub members: Vec<MemberDescription>,
+    /// What the connecting principal may do on this group, as the broker's
+    /// authorizer reports it; `None` when the broker reports nothing.
+    pub authorized_operations: Option<Vec<String>>,
 }
 
 /// Describes ONE group through the coordinator. Replaces `fetch_group_list`
@@ -450,6 +602,7 @@ pub fn describe_consumer_group_blocking(
             format!("group id contains a NUL byte: {group:?}"),
         )
     })?;
+    call.include_authorized_operations(&handle.name, "describe group")?;
     // SAFETY: one group name, alive for the whole call; every pointer read out
     // of the result is copied before the event drops.
     unsafe {
@@ -527,6 +680,12 @@ pub fn describe_consumer_group_blocking(
                 desc,
             )),
             members,
+            authorized_operations: {
+                let mut op_count = 0usize;
+                let ops =
+                    rd::rd_kafka_ConsumerGroupDescription_authorized_operations(desc, &mut op_count);
+                operation_names(ops, op_count)
+            },
         }))
     }
 }

@@ -5,6 +5,7 @@ import { CopyButton } from '../components/CopyButton'
 import { Panel } from '../components/Panel'
 import { Stat } from '../components/Stat'
 import { StalenessChip } from '../components/StalenessChip'
+import { AccessOps } from '../components/AccessOps'
 import { assignorClass } from '../lib/assignor'
 import { statedLag } from '../lib/lag'
 
@@ -59,6 +60,9 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
                 <Stat label="status" value={detail.data.state} />
                 <Stat label="protocol" value={detail.data.group_type || '—'} />
               </dl>
+              <div className="mt-4">
+                <AccessOps operations={detail.data.authorized_operations} />
+              </div>
             </>
           )}
         </Panel>

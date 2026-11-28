@@ -4,6 +4,7 @@ import { getTopicDetail } from '../api/client'
 import { CopyButton } from '../components/CopyButton'
 import { Panel } from '../components/Panel'
 import { StalenessChip } from '../components/StalenessChip'
+import { AccessOps } from '../components/AccessOps'
 import { ConfigTab } from './ConfigTab'
 import { ConsumersTab } from './ConsumersTab'
 import { Timeline } from './timeline/Timeline'
@@ -36,6 +37,7 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
           <CopyButton text={topic} label={topic} />
         </h1>
         <StalenessChip asOf={detail.data?.as_of ?? null} refreshing={detail.isFetching} failed={detail.isError} />
+        <AccessOps operations={detail.data?.authorized_operations ?? null} />
       </div>
       <div role="tablist" className="flex gap-1 border-b border-zinc-200 dark:border-zinc-800">
         {TABS.map((t) => (

@@ -24,8 +24,23 @@ describe('GroupDetailView', () => {
     unreadable_partitions: 0,
     assignment_strategy: 'range',
     group_type: 'Classic',
+    authorized_operations: null,
     as_of: Date.now(),
     ...over,
+  })
+
+  it('shows what the key may do on the group, marking rights that change it', async () => {
+    vi.mocked(client.getGroupDetail).mockResolvedValue(detail({ authorized_operations: ['READ', 'DESCRIBE', 'DELETE'] }))
+    await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
+    expect(await screen.findByText('DELETE')).toHaveAttribute('data-mutating', 'true')
+    expect(screen.getByText('READ')).toHaveAttribute('data-mutating', 'false')
+  })
+
+  it('shows nothing about rights when the broker reports none', async () => {
+    vi.mocked(client.getGroupDetail).mockResolvedValue(detail())
+    await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
+    await screen.findByText('billing')
+    expect(screen.queryByTestId('access-ops')).not.toBeInTheDocument()
   })
 
   // Owner ruling 2026-08-20: broker order is arbitrary and reshuffles between

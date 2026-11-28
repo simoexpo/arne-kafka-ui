@@ -52,6 +52,7 @@ async fn clusters_endpoint_serves_stale_instantly_and_refreshes_behind_it() {
             status: HealthStatus::Unreachable,
             broker_count: None,
             error: Some("seeded".into()),
+            authorized_operations: None,
         },
         seeded_at,
     );
@@ -195,6 +196,23 @@ async fn topic_detail_shows_partitions_offsets_and_configs() {
     );
 }
 
+#[tokio::test]
+async fn topic_detail_reports_what_the_key_may_do_on_the_topic() {
+    let bootstrap = start_kafka().await;
+    create_topic(&bootstrap, "acl-topic", 1).await;
+    let state = state_for(&bootstrap, vec![]);
+    let (status, body) = get_json(app(state), "/api/clusters/test/topics/acl-topic").await;
+    assert_eq!(status, 200);
+    let ops: Vec<&str> = body["authorized_operations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("operations reported by the broker's authorizer: {body}"))
+        .iter()
+        .map(|o| o.as_str().unwrap())
+        .collect();
+    assert!(ops.contains(&"READ"), "a super user may read: {ops:?}");
+    assert!(ops.contains(&"WRITE"), "a super user may write: {ops:?}");
+}
+
 /// Regression: `describe_configs` inside `topic_detail` must carry the same
 /// explicit ADMIN_TIMEOUT as every other Kafka call. Without it, librdkafka's
 /// default request timeout (~60s) applies, so a dead broker makes this
@@ -236,6 +254,35 @@ async fn unknown_topic_detail_is_404() {
 /// members while it is Stable and consuming — a live group rendered as dead.
 /// The coordinator-side describe is the only thing that tells the truth, so
 /// this pins the case the binding exists for.
+#[tokio::test]
+async fn group_detail_reports_what_the_key_may_do_on_the_group() {
+    let bootstrap = start_kafka().await;
+    create_topic(&bootstrap, "acl-group-topic", 1).await;
+    produce(&bootstrap, "acl-group-topic", 3).await;
+    let _live = spawn_live_consumer(&bootstrap, "acl-group-topic", "acl-group");
+    let state = state_for(&bootstrap, vec![]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let body = loop {
+        let (_, body) = get_json(app(state.clone()), "/api/clusters/test/groups/acl-group").await;
+        if body["state"] == "Stable" {
+            break body;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "acl-group never became stable: {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
+    let ops: Vec<&str> = body["authorized_operations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("operations reported by the broker's authorizer: {body}"))
+        .iter()
+        .map(|o| o.as_str().unwrap())
+        .collect();
+    assert!(ops.contains(&"READ"), "a super user may read the group: {ops:?}");
+    assert!(ops.contains(&"DESCRIBE"), "a super user may describe the group: {ops:?}");
+}
+
 #[tokio::test]
 async fn group_detail_tells_the_truth_about_a_new_protocol_group() {
     let bootstrap = start_kafka().await;
@@ -1633,6 +1680,33 @@ async fn overview_reports_brokers_and_counts() {
     ) {
         assert!(big < small, "higher partition count ranks first: {names:?}");
     }
+}
+
+#[tokio::test]
+async fn overview_reports_what_the_configured_key_may_do_on_the_cluster() {
+    let bootstrap = start_kafka().await;
+    let state = state_for(&bootstrap, vec![]);
+    let (status, body) = get_json(app(state), "/api/clusters/test/overview").await;
+    assert_eq!(status, 200);
+    let access = &body["access"];
+    assert_eq!(access["username"], serde_json::Value::Null, "no SASL configured: {access}");
+    let ops: Vec<&str> = access["operations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("operations reported by the broker's authorizer: {access}"))
+        .iter()
+        .map(|o| o.as_str().unwrap())
+        .collect();
+    assert!(ops.contains(&"DESCRIBE"), "a super user may describe: {ops:?}");
+    assert!(ops.contains(&"ALTER"), "a super user may alter: {ops:?}");
+}
+
+#[tokio::test]
+async fn overview_names_the_configured_bootstrap_servers() {
+    let bootstrap = start_kafka().await;
+    let state = state_for(&bootstrap, vec![]);
+    let (status, body) = get_json(app(state), "/api/clusters/test/overview").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["bootstrap"], bootstrap, "the address Arne was configured with: {body}");
 }
 
 #[tokio::test]

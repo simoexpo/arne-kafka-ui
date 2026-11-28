@@ -110,6 +110,9 @@ pub struct TopicDetail {
     pub name: String,
     pub partitions: Vec<PartitionInfo>,
     pub configs: Vec<ConfigEntryOut>,
+    /// What the configured key may do on this topic (`null` when the broker
+    /// reports nothing — no authorizer — which is unknown, never nothing).
+    pub authorized_operations: Option<Vec<String>>,
     pub as_of: i64,
 }
 
@@ -185,22 +188,14 @@ async fn topic_detail_uncached(
     let part_handle = handle.clone();
     let part_topic = topic.clone();
     let partitions_fut = tokio::task::spawn_blocking(move || {
-        let md = part_handle
-            .consumer()
-            .fetch_metadata(Some(&part_topic), ADMIN_TIMEOUT)
-            .map_err(|e| error::from_kafka(&part_handle.name, "fetch metadata", &e))?;
-        let t = md
-            .topics()
-            .iter()
-            .find(|t| t.name() == part_topic && !t.partitions().is_empty())
-            .ok_or_else(|| ApiError::topic_not_found(&part_handle.name, &part_topic))?;
+        let described = ffi::describe_topic_blocking(&part_handle, &part_topic, ADMIN_TIMEOUT)?;
         // Two batched ListOffsets calls for the whole topic, not a sequential
         // watermark round trip per partition: a 1000-partition topic used to
         // cost 1000 round trips on every 10s poll of this tab.
-        let wanted: Vec<(String, i32)> = t
-            .partitions()
+        let wanted: Vec<(String, i32)> = described
+            .partitions
             .iter()
-            .map(|p| (part_topic.clone(), p.id()))
+            .map(|p| (part_topic.clone(), p.id))
             .collect();
         let starts = ffi::offsets_by_partition(
             &part_handle,
@@ -217,30 +212,32 @@ async fn topic_detail_uncached(
             .iter()
             .filter_map(|(t, p)| heads.get(t, *p).map(|hi| (*p, hi)))
             .collect();
-        let partitions = t
-            .partitions()
+        let partitions = described
+            .partitions
             .iter()
             .map(|p| PartitionInfo {
-                id: p.id(),
-                leader: p.leader(),
-                replicas: p.replicas().to_vec(),
-                isr: p.isr().to_vec(),
-                start_offset: starts.get(&p.id()).copied().unwrap_or(-1),
-                end_offset: ends.get(&p.id()).copied().unwrap_or(-1),
+                id: p.id,
+                leader: p.leader,
+                replicas: p.replicas.clone(),
+                isr: p.isr.clone(),
+                start_offset: starts.get(&p.id).copied().unwrap_or(-1),
+                end_offset: ends.get(&p.id).copied().unwrap_or(-1),
             })
             .collect();
-        Ok::<_, ApiError>((partitions, heads_at))
+        Ok::<_, ApiError>((partitions, heads_at, described.authorized_operations))
     });
 
     let (configs, partitions) = tokio::join!(configs_fut, partitions_fut);
     // partition errors (incl. topic_not_found) take precedence over config errors
-    let (partitions, heads_at) = partitions.map_err(ApiError::task_join)??;
+    let (partitions, heads_at, authorized_operations) =
+        partitions.map_err(ApiError::task_join)??;
     let configs = configs?;
     // No fresher than the heads it shows.
     Ok(TopicDetail {
         name: topic,
         partitions,
         configs,
+        authorized_operations,
         as_of: heads_at.min(now_ms()),
     })
 }
@@ -328,6 +325,9 @@ pub struct GroupDetail {
     /// Empty when the group holds no members to negotiate one.
     pub assignment_strategy: String,
     pub members: Vec<MemberInfo>,
+    /// What the configured key may do on this group (`null` when the broker
+    /// reports nothing, or the coordinator no longer knows the group).
+    pub authorized_operations: Option<Vec<String>>,
     pub partitions: Vec<PartitionLag>,
     /// How many partitions this group has committed on whose head could not be
     /// read. They are absent from `partitions`, so a total computed from those
@@ -1004,6 +1004,9 @@ async fn group_detail_uncached(
         };
         Ok(GroupDetail {
             group_id: group.clone(),
+            authorized_operations: described
+                .as_ref()
+                .and_then(|d| d.authorized_operations.clone()),
             state: described
                 .as_ref()
                 .map(|d| d.state.clone())
@@ -1274,6 +1277,10 @@ pub struct TopicPartitions {
 
 #[derive(Debug, Serialize, Clone)]
 pub struct Overview {
+    /// The address Arne was configured with — distinct from `brokers`, which
+    /// is what the cluster reports once reached.
+    pub bootstrap: String,
+    pub access: KeyAccess,
     pub brokers: Vec<BrokerInfo>,
     pub controller_id: Option<i32>, // librdkafka metadata does not expose the controller; null in v1
     pub topic_count: usize,
@@ -1281,6 +1288,25 @@ pub struct Overview {
     pub under_replicated_partitions: usize,
     pub top_topics: Vec<TopicPartitions>,
     pub as_of: i64,
+}
+
+/// What the configured credentials may do on the cluster: the SASL username
+/// Arne connects with (`None` on a plaintext cluster) and the cluster-level
+/// operations the broker's authorizer grants it (`None` when the broker
+/// reports none — no authorizer — which is "unknown", never "nothing").
+#[derive(Debug, Serialize, Clone, PartialEq)]
+pub struct KeyAccess {
+    pub username: Option<String>,
+    pub operations: Option<Vec<String>>,
+}
+
+impl KeyAccess {
+    pub fn of(config: &crate::config::ClusterConfig, health: &super::ClusterHealth) -> Self {
+        KeyAccess {
+            username: config.sasl.as_ref().map(|s| s.username.clone()),
+            operations: health.authorized_operations.clone(),
+        }
+    }
 }
 
 /// Ranked by partition count — the only size-ish signal the overview's one
@@ -1326,6 +1352,17 @@ pub async fn overview(handle: Arc<ClusterHandle>) -> Result<Arc<Overview>, ApiEr
 
 fn overview_blocking(handle: &ClusterHandle) -> Result<Overview, ApiError> {
     {
+        // The health probe's DescribeCluster carries the authorized
+        // operations; shared through its snapshot, so an overview costs no
+        // call of its own when the clusters list just refreshed.
+        let health = snapshot::cached_or_refresh(
+            &handle.health_snapshot,
+            &handle.snapshot_flight,
+            "health",
+            super::HEALTH_TTL_MS,
+            || Ok(handle.health_blocking()),
+        )?;
+        let access = KeyAccess::of(&handle.config, &health);
         let md = handle
             .consumer()
             .fetch_metadata(None, ADMIN_TIMEOUT)
@@ -1350,6 +1387,8 @@ fn overview_blocking(handle: &ClusterHandle) -> Result<Overview, ApiError> {
                 .count();
         }
         Ok(Overview {
+            bootstrap: handle.config.bootstrap.clone(),
+            access,
             brokers,
             controller_id: None,
             topic_count: md.topics().len(),
@@ -1366,7 +1405,59 @@ fn overview_blocking(handle: &ClusterHandle) -> Result<Overview, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::super::group_lag_cache::Classification;
+    use super::super::{ClusterHealth, HealthStatus};
     use super::*;
+
+    fn sasl_cluster(username: &str) -> crate::config::ClusterConfig {
+        crate::config::ClusterConfig {
+            name: "a".into(),
+            bootstrap: "127.0.0.1:1".into(),
+            sasl: Some(crate::config::SaslConfig {
+                mechanism: crate::config::SaslMechanism::Plain,
+                username: username.into(),
+                password: "x".into(),
+                tls: true,
+            }),
+            schema_registry: None,
+            broker_call_stats_ms: 0,
+        }
+    }
+
+    #[test]
+    fn key_access_names_the_sasl_user_and_passes_the_reported_operations_through() {
+        let health = ClusterHealth {
+            status: HealthStatus::Healthy,
+            broker_count: Some(1),
+            error: None,
+            authorized_operations: Some(vec!["DESCRIBE".into(), "ALTER".into()]),
+        };
+        assert_eq!(
+            KeyAccess::of(&sasl_cluster("svc-key"), &health),
+            KeyAccess {
+                username: Some("svc-key".into()),
+                operations: Some(vec!["DESCRIBE".into(), "ALTER".into()]),
+            }
+        );
+    }
+
+    #[test]
+    fn key_access_is_unknown_not_empty_when_the_broker_reports_no_operations() {
+        let mut cfg = sasl_cluster("svc-key");
+        cfg.sasl = None;
+        let health = ClusterHealth {
+            status: HealthStatus::Healthy,
+            broker_count: Some(1),
+            error: None,
+            authorized_operations: None,
+        };
+        assert_eq!(
+            KeyAccess::of(&cfg, &health),
+            KeyAccess {
+                username: None,
+                operations: None,
+            }
+        );
+    }
 
     /// Owner ruling 2026-08-17: groups that use Kafka's membership protocol
     /// only for coordination (schema registry's "sr", Connect's "connect")

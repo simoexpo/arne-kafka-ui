@@ -58,6 +58,16 @@ pub async fn start_kafka() -> String {
                 // round 3's N4 test) hangs/times out forever, not transiently.
                 .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
                 .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1")
+                // An authorizer, so the broker reports what the connecting
+                // principal may do (KIP-430) — without one every
+                // `authorized operations` answer is "not reported". The
+                // plaintext principal is ANONYMOUS; as a super user it keeps
+                // every other test's calls allowed.
+                .with_env_var(
+                    "KAFKA_AUTHORIZER_CLASS_NAME",
+                    "org.apache.kafka.metadata.authorizer.StandardAuthorizer",
+                )
+                .with_env_var("KAFKA_SUPER_USERS", "User:ANONYMOUS")
                 .with_container_name(KAFKA_CONTAINER_NAME)
                 .with_reuse(ReuseDirective::Always)
                 .start()

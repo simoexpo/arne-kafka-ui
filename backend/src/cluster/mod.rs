@@ -161,6 +161,11 @@ pub struct ClusterHealth {
     pub status: HealthStatus,
     pub broker_count: Option<usize>,
     pub error: Option<String>,
+    /// Carried by the same DescribeCluster that answers the health question,
+    /// so the overview can show it without a call of its own. Not part of the
+    /// clusters list payload.
+    #[serde(skip)]
+    pub authorized_operations: Option<Vec<String>>,
 }
 
 impl ClusterHandle {
@@ -322,11 +327,13 @@ impl ClusterHandle {
                 status: HealthStatus::Unreachable,
                 broker_count: None,
                 error: Some(e.message),
+                authorized_operations: None,
             },
             Err(e) => ClusterHealth {
                 status: HealthStatus::Unreachable,
                 broker_count: None,
                 error: Some(e.to_string()),
+                authorized_operations: None,
             },
         };
         // The cache stamped the probe when it stored it; a probe that never
@@ -372,6 +379,7 @@ impl ClusterHandle {
                     status: HealthStatus::Healthy,
                     broker_count: Some(described.brokers.len()),
                     error: None,
+                    authorized_operations: described.authorized_operations,
                 }
             }
             Err(e) => match self.note_shared_failure_and_maybe_recover() {
@@ -380,11 +388,13 @@ impl ClusterHandle {
                     status: HealthStatus::Healthy,
                     broker_count: Some(brokers),
                     error: None,
+                    authorized_operations: None,
                 },
                 None => ClusterHealth {
                     status: HealthStatus::Unreachable,
                     broker_count: None,
                     error: Some(e.message),
+                    authorized_operations: None,
                 },
             },
         }
@@ -574,6 +584,7 @@ mod tests {
             status: HealthStatus::Healthy,
             broker_count: Some(3),
             error: None,
+            authorized_operations: None,
         };
         let seeded_at = crate::util::now_ms() - 60_000; // long stale
         handle.health_snapshot.put(seeded.clone(), seeded_at);

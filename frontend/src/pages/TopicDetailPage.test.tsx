@@ -33,10 +33,29 @@ const detail = {
     { name: 'retention.bytes', value: '-1', is_default: true },
     { name: 'max.message.bytes', value: '1048576', is_default: true },
   ],
+  authorized_operations: null,
   as_of: Date.now(),
 }
 
 describe('TopicDetailView', () => {
+  it('shows what the key may do on the topic next to its name, marking rights that change it', async () => {
+    vi.mocked(client.getTopicDetail).mockResolvedValue({ ...detail, authorized_operations: ['READ', 'DESCRIBE', 'WRITE'] })
+    await renderWithRouter(<TopicDetailView cluster="prod" topic="orders" />, {
+      initialPath: '/c/prod/topics/orders?tab=partitions',
+    })
+    expect(await screen.findByText('WRITE')).toHaveAttribute('data-mutating', 'true')
+    expect(screen.getByText('READ')).toHaveAttribute('data-mutating', 'false')
+  })
+
+  it('shows nothing about rights when the broker reports none', async () => {
+    vi.mocked(client.getTopicDetail).mockResolvedValue(detail)
+    await renderWithRouter(<TopicDetailView cluster="prod" topic="orders" />, {
+      initialPath: '/c/prod/topics/orders?tab=partitions',
+    })
+    await screen.findByText('orders')
+    expect(screen.queryByTestId('access-ops')).not.toBeInTheDocument()
+  })
+
   // Owner ruling 2026-08-19: reloading a tabbed page must keep you on the
   // tab you were reading, so the selected tab lives in the URL.
   it('opens the tab named in the URL instead of resetting to the first one', async () => {

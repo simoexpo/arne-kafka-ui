@@ -15,7 +15,14 @@ export interface ClustersResponse {
 
 export interface BrokerInfo { id: number; host: string; port: number }
 export interface TopicPartitions { name: string; partitions: number }
+// What the configured key may do: the SASL username Arne connects with
+// (null on a plaintext cluster) and the cluster-level operations the
+// broker's authorizer grants it — null when the broker reports none, which
+// means unknown, never "nothing".
+export interface KeyAccess { username: string | null; operations: string[] | null }
 export interface Overview {
+  bootstrap: string
+  access: KeyAccess
   brokers: BrokerInfo[]
   controller_id: number | null
   topic_count: number
@@ -49,6 +56,9 @@ export interface TopicDetail {
   name: string
   partitions: PartitionInfo[]
   configs: ConfigEntry[]
+  // What the configured key may do on this topic; null when the broker
+  // reports nothing (no authorizer), which is unknown, not nothing.
+  authorized_operations: string[] | null
   as_of: number
 }
 
@@ -156,6 +166,9 @@ export interface GroupDetail {
   // `Classic` or `Consumer` (KIP-848) — which rebalance protocol it speaks.
   group_type: string
   members: MemberInfo[]
+  // What the configured key may do on this group; null when the broker
+  // reports nothing.
+  authorized_operations: string[] | null
   partitions: PartitionLag[]
   // Partitions this group commits on whose head could not be read: absent from
   // `partitions`, so a total summed from those rows alone would under-report.
