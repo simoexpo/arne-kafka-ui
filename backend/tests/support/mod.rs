@@ -654,6 +654,23 @@ pub async fn produce_at_many(
     }
 }
 
+pub async fn produce_at_many_at_once(bootstrap: &str, topic: &str, records: &[(i32, String, String, i64)]) {
+    let producer: FutureProducer = client(bootstrap).create().unwrap();
+    let deliveries = records.iter().map(|(partition, key, value, ts_ms)| {
+        producer.send(
+            FutureRecord::to(topic)
+                .key(key)
+                .payload(value)
+                .partition(*partition)
+                .timestamp(*ts_ms),
+            Duration::from_secs(10),
+        )
+    });
+    for delivery in futures_util::future::join_all(deliveries).await {
+        delivery.unwrap();
+    }
+}
+
 /// Produces `count` messages (keys/values `k0`/`v0` .. ) to `topic` inside
 /// one committed Kafka transaction.
 ///

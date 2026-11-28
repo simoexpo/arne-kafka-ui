@@ -29,6 +29,7 @@ pub enum OffsetSpec {
 pub struct PartitionFetch {
     pub partition: i32,
     pub records: Vec<RawRecord>,
+    pub wire_bytes: usize,
     pub high_watermark: i64,
     pub last_stable_offset: i64,
     pub log_start_offset: i64,
@@ -417,6 +418,7 @@ impl ReadPool {
         Ok(PartitionFetch {
             partition,
             records,
+            wire_bytes: data.records.as_ref().map_or(0, |bytes| bytes.len()),
             high_watermark: data.high_watermark,
             last_stable_offset: data.last_stable_offset,
             log_start_offset: data.log_start_offset,

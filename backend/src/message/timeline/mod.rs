@@ -38,6 +38,7 @@ mod engine;
 mod event;
 pub(crate) mod leftovers;
 mod merge;
+pub(crate) mod stall_limit;
 mod window;
 
 pub use anchor::{TimelineAnchorInput, resolve_positions_blocking};

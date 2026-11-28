@@ -1,5 +1,6 @@
 use super::schema_registry::SchemaRegistry;
 use super::timeline::leftovers::Leftovers;
+use super::timeline::stall_limit::StallLimit;
 use super::{HeaderOut, MessageOut, decode};
 use crate::cluster::{ADMIN_TIMEOUT, ClusterHandle, ffi};
 use crate::error::ApiError;
@@ -149,6 +150,8 @@ pub struct FetchOutcome {
     /// deadline that expires after repeated errors can NAME them instead of
     /// reporting a bare timeout as if the cluster had simply been quiet.
     pub last_error: Option<String>,
+    pub wire_bytes_per_decoded_record: Option<u64>,
+    pub took: std::time::Duration,
 }
 
 /// Decodes exactly one record — the shared decode step both the batch API
@@ -205,6 +208,9 @@ pub struct WarmPage {
     pub leftovers: Option<Leftovers>,
     /// See `timeline::engine`'s `reduced_span`.
     pub span_ceiling: Option<u64>,
+    pub wire_bytes_per_decoded_record: Option<u64>,
+    pub chunk_records: Option<u64>,
+    pub stall_limit: StallLimit,
 }
 
 impl WarmPage {
@@ -213,6 +219,9 @@ impl WarmPage {
             topic: topic.to_string(),
             leftovers: None,
             span_ceiling: None,
+            wire_bytes_per_decoded_record: None,
+            chunk_records: None,
+            stall_limit: StallLimit::none(),
         }
     }
 }

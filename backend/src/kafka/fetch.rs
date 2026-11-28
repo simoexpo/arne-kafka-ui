@@ -1,5 +1,5 @@
 use super::error::ReadError;
-use super::pool::{OffsetSpec, PartitionReader};
+use super::pool::{OffsetSpec, PartitionFetch, PartitionReader};
 use crate::error::ApiError;
 use crate::message::fetch::{FetchOutcome, RawRecord};
 use crate::message::range::PartitionRange;
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 pub const FETCH_DEADLINE: Duration = Duration::from_secs(10);
 pub const FIRST_RECORD_ALLOWANCE: Duration = Duration::from_secs(20);
 pub const MAX_BYTES: i32 = 4 * 1024 * 1024;
+const SIZED_FETCH_FLOOR_BYTES: i32 = 64 * 1024;
 pub const MAX_WAIT_MS: i32 = 500;
 const ERROR_BACKOFF: Duration = Duration::from_millis(500);
 
@@ -32,46 +33,59 @@ pub fn fetch_call_count(topic: &str) -> u64 {
         .unwrap_or(0)
 }
 
+fn window_max_bytes(remaining_offsets: i64, wire_bytes_per_decoded_record: Option<u64>) -> i32 {
+    let Some(wire_bytes_per_decoded_record) = wire_bytes_per_decoded_record else {
+        return MAX_BYTES;
+    };
+    let window_bytes = (remaining_offsets.max(1) as u64).saturating_mul(wire_bytes_per_decoded_record);
+    let with_margin = window_bytes.saturating_add(window_bytes / 4);
+    with_margin.clamp(SIZED_FETCH_FLOOR_BYTES as u64, MAX_BYTES as u64) as i32
+}
+
 struct Cursor {
     partition: i32,
     next: i64,
     end: i64,
     complete: bool,
+    last_response_decoded_nothing: bool,
+}
+
+pub struct WindowsRequest<'a> {
+    pub cluster: &'a str,
+    pub topic: &'a str,
+    pub windows: &'a [PartitionRange],
+    pub cap: usize,
+    pub wire_bytes_per_decoded_record: Option<u64>,
 }
 
 pub async fn fetch_windows(
     reader: &dyn PartitionReader,
-    cluster: &str,
-    topic: &str,
-    ranges: &[PartitionRange],
-    cap: usize,
+    request: WindowsRequest<'_>,
     cancelled: &AtomicBool,
     on_fetched: &mut (dyn FnMut(u64) + Send),
 ) -> Result<FetchOutcome, ApiError> {
-    fetch_windows_within(
-        reader,
-        cluster,
-        topic,
-        ranges,
-        cap,
-        cancelled,
-        on_fetched,
-        FIRST_RECORD_ALLOWANCE,
-    )
-    .await
+    fetch_windows_within(reader, request, cancelled, on_fetched, FIRST_RECORD_ALLOWANCE).await
 }
 
-#[allow(clippy::too_many_arguments)]
+fn wire_bytes_per_decoded_record(fetched: &PartitionFetch) -> Option<u64> {
+    let decoded = fetched.records.len();
+    (decoded > 0).then(|| (fetched.wire_bytes / decoded).max(1) as u64)
+}
+
 async fn fetch_windows_within(
     reader: &dyn PartitionReader,
-    cluster: &str,
-    topic: &str,
-    ranges: &[PartitionRange],
-    cap: usize,
+    request: WindowsRequest<'_>,
     cancelled: &AtomicBool,
     on_fetched: &mut (dyn FnMut(u64) + Send),
     first_record_allowance: Duration,
 ) -> Result<FetchOutcome, ApiError> {
+    let WindowsRequest {
+        cluster,
+        topic,
+        windows: ranges,
+        cap,
+        wire_bytes_per_decoded_record: known_wire_bytes_per_decoded_record,
+    } = request;
     let mut complete: HashSet<i32> = ranges
         .iter()
         .filter(|r| r.start >= r.end)
@@ -85,12 +99,15 @@ async fn fetch_windows_within(
             next: r.start,
             end: r.end,
             complete: false,
+            last_response_decoded_nothing: false,
         })
         .collect();
     if !cursors.is_empty() {
         record_fetch_call(topic);
     }
+    let started = Instant::now();
     let mut out: Vec<RawRecord> = Vec::new();
+    let mut wire_bytes_per_decoded_record = known_wire_bytes_per_decoded_record;
     let mut last_error: Option<String> = None;
     let mut deadline = Instant::now() + first_record_allowance;
 
@@ -100,17 +117,25 @@ async fn fetch_windows_within(
         && !cancelled.load(Ordering::SeqCst)
     {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let round: Vec<(i32, i64)> = cursors
+        let round: Vec<(i32, i64, i32)> = cursors
             .iter()
             .filter(|c| !c.complete)
-            .map(|c| (c.partition, c.next))
+            .map(|c| {
+                let max_bytes = if c.last_response_decoded_nothing {
+                    MAX_BYTES
+                } else {
+                    window_max_bytes(c.end - c.next, wire_bytes_per_decoded_record)
+                };
+                (c.partition, c.next, max_bytes)
+            })
             .collect();
-        let results = futures_util::future::join_all(round.iter().map(|&(p, next)| async move {
+        let results = futures_util::future::join_all(round.iter().map(|&(p, next, max_bytes)| async move {
             (
                 p,
+                max_bytes,
                 tokio::time::timeout(
                     remaining,
-                    reader.fetch(topic, p, next, MAX_BYTES, MAX_WAIT_MS),
+                    reader.fetch(topic, p, next, max_bytes, MAX_WAIT_MS),
                 )
                 .await,
             )
@@ -119,7 +144,7 @@ async fn fetch_windows_within(
 
         let delivered_before = out.len();
         let mut errored = false;
-        for (p, result) in results {
+        for (p, asked_bytes, result) in results {
             let cursor = cursors
                 .iter_mut()
                 .find(|c| c.partition == p)
@@ -151,6 +176,8 @@ async fn fetch_windows_within(
                     errored = true;
                 }
                 Ok(Ok(fetched)) => {
+                    wire_bytes_per_decoded_record =
+                        self::wire_bytes_per_decoded_record(&fetched).or(wire_bytes_per_decoded_record);
                     let mut delivered_any = false;
                     for mut record in fetched.records {
                         if record.offset < cursor.next {
@@ -172,11 +199,13 @@ async fn fetch_windows_within(
                         }
                         on_fetched(out.len() as u64);
                     }
-                    if cursor.next >= cursor.end
-                        || (!delivered_any && fetched.last_stable_offset >= cursor.end)
-                    {
+                    let nothing_left_to_deliver = !delivered_any
+                        && asked_bytes == MAX_BYTES
+                        && fetched.last_stable_offset >= cursor.end;
+                    if cursor.next >= cursor.end || nothing_left_to_deliver {
                         cursor.complete = true;
                     }
+                    cursor.last_response_decoded_nothing = !delivered_any;
                 }
             }
         }
@@ -195,6 +224,8 @@ async fn fetch_windows_within(
         records: out,
         complete,
         last_error,
+        wire_bytes_per_decoded_record,
+        took: started.elapsed(),
     })
 }
 
@@ -213,10 +244,13 @@ pub async fn fetch_one(
     let cancelled = AtomicBool::new(false);
     let outcome = fetch_windows(
         reader,
-        cluster,
-        topic,
-        std::slice::from_ref(&range),
-        1,
+        WindowsRequest {
+            cluster,
+            topic,
+            windows: std::slice::from_ref(&range),
+            cap: 1,
+            wire_bytes_per_decoded_record: None,
+        },
         &cancelled,
         &mut |_| {},
     )
@@ -283,6 +317,7 @@ mod tests {
         PartitionFetch {
             partition,
             records: records(partition, offsets),
+            wire_bytes: 0,
             high_watermark: hw,
             last_stable_offset: lso,
             log_start_offset: log_start,
@@ -341,7 +376,7 @@ mod tests {
 
     async fn run(reader: &Scripted, windows: &[PartitionRange], cap: usize) -> FetchOutcome {
         let cancelled = AtomicBool::new(false);
-        fetch_windows(reader, "test", "t", windows, cap, &cancelled, &mut |_| {})
+        fetch_windows(reader, WindowsRequest { cluster: "test", topic: "t", windows, cap, wire_bytes_per_decoded_record: None }, &cancelled, &mut |_| {})
             .await
             .unwrap()
     }
@@ -380,10 +415,14 @@ mod tests {
     async fn an_empty_response_with_the_stable_offset_past_the_end_means_the_rest_is_holes() {
         let r = Scripted::new();
         r.push(0, Ok(response(0, &[10], 20, 20, 0)));
-        r.push(0, Ok(response(0, &[], 20, 20, 0)));
+        let empty_answer_to_the_sized_ask = response(0, &[], 20, 20, 0);
+        let empty_answer_to_the_full_ask = response(0, &[], 20, 20, 0);
+        r.push(0, Ok(empty_answer_to_the_sized_ask));
+        r.push(0, Ok(empty_answer_to_the_full_ask));
         let out = run(&r, &[window(0, 10, 14)], usize::MAX).await;
         assert_eq!(out.records.len(), 1);
         assert!(out.complete.contains(&0));
+        assert_eq!(r.calls().len(), 3);
     }
 
     #[tokio::test]
@@ -393,10 +432,13 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let out = fetch_windows_within(
             &r,
-            "test",
-            "t",
-            &[window(0, 10, 14)],
-            usize::MAX,
+            WindowsRequest {
+                cluster: "test",
+                topic: "t",
+                windows: &[window(0, 10, 14)],
+                cap: usize::MAX,
+                wire_bytes_per_decoded_record: None,
+            },
             &cancelled,
             &mut |_| {},
             Duration::from_millis(200),
@@ -416,10 +458,13 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let out = fetch_windows_within(
             &r,
-            "test",
-            "t",
-            &[window(0, 0, 10)],
-            usize::MAX,
+            WindowsRequest {
+                cluster: "test",
+                topic: "t",
+                windows: &[window(0, 0, 10)],
+                cap: usize::MAX,
+                wire_bytes_per_decoded_record: None,
+            },
             &cancelled,
             &mut |_| {},
             Duration::from_millis(600),
@@ -446,6 +491,106 @@ mod tests {
         run(&r, &[window(0, 0, 1)], usize::MAX).await;
         let asked = r.max_bytes.lock().unwrap()[0];
         assert!(asked >= 4 * 1024 * 1024, "{asked}");
+    }
+
+    fn sized_response(partition: i32, offsets: &[i64], wire_bytes: usize) -> PartitionFetch {
+        PartitionFetch {
+            wire_bytes,
+            ..response(partition, offsets, 100, 100, 0)
+        }
+    }
+
+    async fn run_knowing_wire_bytes_per_decoded_record(
+        reader: &Scripted,
+        windows: &[PartitionRange],
+        wire_bytes_per_decoded_record: Option<u64>,
+    ) -> FetchOutcome {
+        let cancelled = AtomicBool::new(false);
+        fetch_windows(reader, WindowsRequest { cluster: "test", topic: "t", windows, cap: usize::MAX, wire_bytes_per_decoded_record }, &cancelled, &mut |_| {})
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_fetch_with_a_known_record_size_asks_for_its_window_plus_a_quarter() {
+        let r = Scripted::new();
+        let first_and_one_past_the_window_end = [0, 100];
+        r.push(0, Ok(sized_response(0, &first_and_one_past_the_window_end, 2_000)));
+
+        run_knowing_wire_bytes_per_decoded_record(&r, &[window(0, 0, 100)], Some(1_000)).await;
+
+        assert_eq!(r.max_bytes.lock().unwrap()[0], 125_000);
+    }
+
+    #[tokio::test]
+    async fn a_window_larger_than_one_round_trip_still_asks_for_the_ceiling_only() {
+        let r = Scripted::new();
+        let first_and_one_past_the_window_end = [0, 1_000_000];
+        r.push(0, Ok(sized_response(0, &first_and_one_past_the_window_end, 2_000)));
+
+        run_knowing_wire_bytes_per_decoded_record(&r, &[window(0, 0, 1_000_000)], Some(1_000)).await;
+
+        assert_eq!(r.max_bytes.lock().unwrap()[0], MAX_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_sized_fetch_never_asks_for_less_than_the_floor() {
+        let r = Scripted::new();
+        let first_and_one_past_the_window_end = [0, 10];
+        r.push(0, Ok(sized_response(0, &first_and_one_past_the_window_end, 200)));
+
+        run_knowing_wire_bytes_per_decoded_record(&r, &[window(0, 0, 10)], Some(100)).await;
+
+        assert_eq!(r.max_bytes.lock().unwrap()[0], 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn the_next_round_is_sized_from_what_the_last_response_showed() {
+        let r = Scripted::new();
+        r.push(0, Ok(sized_response(0, &[0, 1], 40_000)));
+        r.push(0, Ok(sized_response(0, &[2, 3, 4, 5, 6, 7, 8, 9], 160_000)));
+
+        run_knowing_wire_bytes_per_decoded_record(&r, &[window(0, 0, 10)], Some(10_000)).await;
+
+        let asked = r.max_bytes.lock().unwrap().clone();
+        assert_eq!(asked, vec![125_000, 200_000]);
+    }
+
+    #[tokio::test]
+    async fn a_sized_fetch_that_decodes_nothing_is_asked_again_in_full_before_the_window_is_called_done() {
+        let r = Scripted::new();
+        let nothing_decoded_though_the_stable_offset_is_past_the_window = response(0, &[], 100, 100, 0);
+        r.push(0, Ok(nothing_decoded_though_the_stable_offset_is_past_the_window));
+        r.push(0, Ok(sized_response(0, &[0, 1, 2], 3_000)));
+
+        let out = run_knowing_wire_bytes_per_decoded_record(&r, &[window(0, 0, 3)], Some(100_000)).await;
+
+        assert_eq!(offsets_of(&out), vec![0, 1, 2]);
+        assert!(out.complete.contains(&0));
+        assert_eq!(r.max_bytes.lock().unwrap().clone(), vec![375_000, MAX_BYTES]);
+    }
+
+    #[tokio::test]
+    async fn the_outcome_reports_the_record_size_it_observed() {
+        let r = Scripted::new();
+        r.push(0, Ok(sized_response(0, &[0, 1], 4_000)));
+
+        let out = run_knowing_wire_bytes_per_decoded_record(&r, &[window(0, 0, 2)], None).await;
+
+        assert_eq!(out.wire_bytes_per_decoded_record, Some(2_000));
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_delivered_nothing_keeps_the_record_size_it_was_given() {
+        let r = Scripted::new();
+        let empty_answer_to_the_sized_ask = sized_response(0, &[], 0);
+        let empty_answer_to_the_full_ask = sized_response(0, &[], 0);
+        r.push(0, Ok(empty_answer_to_the_sized_ask));
+        r.push(0, Ok(empty_answer_to_the_full_ask));
+
+        let out = run_knowing_wire_bytes_per_decoded_record(&r, &[window(0, 0, 2)], Some(700)).await;
+
+        assert_eq!(out.wire_bytes_per_decoded_record, Some(700));
     }
 
     #[tokio::test]
@@ -486,7 +631,7 @@ mod tests {
         r.push(0, Ok(response(0, &[2, 3], 10, 10, 0)));
         let cancelled = AtomicBool::new(false);
         let mut n = 0;
-        let out = fetch_windows(&r, "test", "t", &[window(0, 0, 4)], usize::MAX, &cancelled, &mut |_| {
+        let out = fetch_windows(&r, WindowsRequest { cluster: "test", topic: "t", windows: &[window(0, 0, 4)], cap: usize::MAX, wire_bytes_per_decoded_record: None }, &cancelled, &mut |_| {
             n += 1;
             if n == 2 {
                 cancelled.store(true, Ordering::SeqCst);
@@ -504,7 +649,7 @@ mod tests {
         let r = Scripted::new();
         r.push(0, Err(ReadError::Protocol(kafka_protocol::ResponseError::TopicAuthorizationFailed)));
         let cancelled = AtomicBool::new(false);
-        let err = fetch_windows(&r, "test", "t", &[window(0, 0, 4)], usize::MAX, &cancelled, &mut |_| {})
+        let err = fetch_windows(&r, WindowsRequest { cluster: "test", topic: "t", windows: &[window(0, 0, 4)], cap: usize::MAX, wire_bytes_per_decoded_record: None }, &cancelled, &mut |_| {})
             .await
             .unwrap_err();
         assert_eq!(err.code, "broker_refused");
@@ -528,7 +673,7 @@ mod tests {
         r.push(1, Ok(response(1, &[0, 1, 2], 3, 3, 0)));
         let cancelled = AtomicBool::new(false);
         let mut seen = Vec::new();
-        fetch_windows(&r, "test", "t", &[window(0, 0, 2), window(1, 0, 3)], usize::MAX, &cancelled, &mut |n| {
+        fetch_windows(&r, WindowsRequest { cluster: "test", topic: "t", windows: &[window(0, 0, 2), window(1, 0, 3)], cap: usize::MAX, wire_bytes_per_decoded_record: None }, &cancelled, &mut |n| {
             seen.push(n)
         })
         .await
@@ -551,12 +696,12 @@ mod tests {
         let topic = "fetch-count-topic-empty";
         let cancelled = AtomicBool::new(false);
         let before = fetch_call_count(topic);
-        fetch_windows(&r, "test", topic, &[window(0, 5, 5)], usize::MAX, &cancelled, &mut |_| {})
+        fetch_windows(&r, WindowsRequest { cluster: "test", topic, windows: &[window(0, 5, 5)], cap: usize::MAX, wire_bytes_per_decoded_record: None }, &cancelled, &mut |_| {})
             .await
             .unwrap();
         assert_eq!(fetch_call_count(topic), before, "nothing went to the broker");
         r.push(0, Ok(response(0, &[5], 6, 6, 0)));
-        fetch_windows(&r, "test", topic, &[window(0, 5, 6)], usize::MAX, &cancelled, &mut |_| {})
+        fetch_windows(&r, WindowsRequest { cluster: "test", topic, windows: &[window(0, 5, 6)], cap: usize::MAX, wire_bytes_per_decoded_record: None }, &cancelled, &mut |_| {})
             .await
             .unwrap();
         assert_eq!(fetch_call_count(topic), before + 1);

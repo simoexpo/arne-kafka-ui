@@ -16,6 +16,7 @@ use super::cursor::{Cursor, Direction};
 use super::event::TimelineEvent;
 use super::leftovers;
 use super::merge::{chunk_display_order, merge_prefers};
+use super::stall_limit::{MAX_CHUNK_RECORDS, Stall, StallLimit};
 use super::window::{
     adjacent_offset, at_edge, cap_windows_to_budget, clamp_positions, page_windows,
 };
@@ -58,18 +59,58 @@ fn no_progress_error(cluster: &str, last_broker_error: Option<&str>) -> ApiError
     ApiError::fetch_deadline(cluster, message)
 }
 
-/// How many RECORDS one scan iteration ("chunk") asks for in total, split
-/// across the partitions it is still scanning — not a span per partition
-/// (owner ruling 2026-08-28, from measurement on a real link): the cost of
-/// a chunk is the records it moves, so a per-partition span made a chunk
-/// 30× heavier on a 30-partition topic than on a 2-partition one, and every
-/// such chunk stalled out its fetch deadline before adapting. Sized so one
-/// chunk lands inside a delivery window on a WAN link (~300 rec/s measured
-/// over a 10s window). Bigger was tried and lost: a chunk the link cannot
-/// deliver stalls, is measured, and is retried smaller (see `reduced_span`),
-/// and each retry pays its own connection — so overshooting costs more than
-/// the boundary it saves.
-const CHUNK_RECORDS: u64 = 2_000;
+/// Small on purpose: a dense filter fills its page from the first chunk, so
+/// its first matches are not kept waiting behind a large fetch.
+const FIRST_CHUNK_RECORDS: u64 = 2_000;
+
+const CHUNK_DECODED_BYTES_CEILING: u64 = 32 * 1024 * 1024;
+/// A chunk fetched in under a quarter of the delivery window can double and
+/// still land in under half of it, well clear of a stall.
+const FAST_CHUNK: Duration = Duration::from_millis(crate::kafka::fetch::FETCH_DEADLINE.as_millis() as u64 / 4);
+
+fn whole_chunk_fetch_time(fetch_took: Duration, offsets_fetched: u64, offsets_in_chunk: u64) -> Option<Duration> {
+    (offsets_fetched > 0).then(|| fetch_took.mul_f64(offsets_in_chunk as f64 / offsets_fetched as f64))
+}
+
+fn grown_chunk_records(
+    chunk_records: u64,
+    estimated_whole_chunk_time: Option<Duration>,
+    decoded_record_bytes: Option<u64>,
+    largest_chunk_allowed: u64,
+) -> u64 {
+    let records_within_the_byte_ceiling = decoded_record_bytes
+        .map_or(u64::MAX, |bytes| (CHUNK_DECODED_BYTES_CEILING / bytes.max(1)).max(1));
+    let grown = if estimated_whole_chunk_time.is_some_and(|took| took < FAST_CHUNK) {
+        chunk_records.saturating_mul(2)
+    } else {
+        chunk_records
+    };
+    grown
+        .min(MAX_CHUNK_RECORDS)
+        .min(records_within_the_byte_ceiling)
+        .min(largest_chunk_allowed)
+}
+
+fn chunk_records_after_a_stall(chunk_records: u64) -> u64 {
+    let never_raised_by_a_stall = chunk_records.min(FIRST_CHUNK_RECORDS);
+    (chunk_records / 2).max(never_raised_by_a_stall)
+}
+
+fn decoded_bytes_per_record(records: &[RawRecord]) -> Option<u64> {
+    let decoded_bytes: usize = records
+        .iter()
+        .map(|record| record.key.as_ref().map_or(0, Vec::len) + record.value.as_ref().map_or(0, Vec::len))
+        .sum();
+    (!records.is_empty()).then(|| (decoded_bytes / records.len()) as u64)
+}
+
+fn stall_recovery_limit(chunk_records: u64) -> u64 {
+    chunk_records.max(FIRST_CHUNK_RECORDS)
+}
+
+fn scan_span(chunk_records: u64, active_partitions: u64) -> u64 {
+    (chunk_records / active_partitions.max(1)).max(1)
+}
 
 /// The span to retry a stalled chunk with, or `None` at the floor.
 ///
@@ -114,16 +155,16 @@ fn reduced_span(span_used: u64, delivered: u64, windows: usize) -> Option<u64> {
 /// collapsed to one record per partition per fetch and never recovered,
 /// reading 44 records in 160 seconds. A chunk that filled its window inside
 /// the deadline is evidence the link can take more, so the ceiling doubles
-/// back up — never past `CHUNK_RECORDS`, which is all an unstalled page asks
-/// for anyway.
-fn grown_span(span_ceiling: u64, span_used: u64, delivered: u64) -> u64 {
+/// back up, never past the chunk the scan currently asks for, which is all
+/// an unstalled page asks for anyway.
+fn grown_span(span_ceiling: u64, span_used: u64, delivered: u64, chunk_records: u64) -> u64 {
     // "Filled its window": the fetch delivered essentially everything the
     // chunk asked for, so the deadline is not what stopped it.
     let filled = delivered + delivered / 4 >= span_used;
     if !filled {
         return span_ceiling;
     }
-    span_ceiling.saturating_mul(2).min(CHUNK_RECORDS)
+    span_ceiling.saturating_mul(2).min(chunk_records)
 }
 
 /// How often (in records popped) a mid-chunk `progress` event goes out —
@@ -178,13 +219,14 @@ pub struct PageRequest {
     pub limit: usize,
     pub filter: Option<Filter>,
     pub budget: u64,
+    pub starts_a_new_scan: bool,
 }
 
 /// The record span this chunk may request per partition: `limit` for an
 /// unfiltered page's very first chunk (so an ordinary "give me the latest
 /// 100" costs one small fetch instead of a whole chunk's worth of records
 /// on the off chance a hole is nearby), otherwise this chunk's share of
-/// `CHUNK_RECORDS` — capped to its share of the remaining budget, split
+/// `chunk_records`, capped to its share of the remaining budget, split
 /// only among partitions still active in `direction` (a partition already
 /// at its edge contributes no window and must not dilute everyone
 /// else's share).
@@ -198,6 +240,7 @@ fn chunk_span(
     // then whatever the measurement said, for the rest of the page and any
     // page that reuses the warm session on the same topic.
     span_ceiling: u64,
+    chunk_records: u64,
 ) -> u64 {
     let per_partition_share = (remaining_budget / active_partitions.max(1)).max(1);
     let base_span = if filter.is_none() {
@@ -213,7 +256,7 @@ fn chunk_span(
         // `timeline::leftovers`).
         rows_needed.max(1)
     } else {
-        (CHUNK_RECORDS / active_partitions.max(1)).max(1)
+        scan_span(chunk_records, active_partitions)
     };
     base_span.min(per_partition_share).min(span_ceiling).max(1)
 }
@@ -273,7 +316,7 @@ pub(crate) trait ChunkSource: Send + Sync + 'static {
         topic: &'a str,
         windows: &'a [PartitionRange],
         cap: usize,
-        reaches_head: &'a HashSet<i32>,
+        wire_bytes_per_decoded_record: Option<u64>,
         cancelled: &'a AtomicBool,
         on_fetched: &'a mut (dyn FnMut(u64) + Send),
     ) -> BoxFuture<'a, Result<fetch::FetchOutcome, ApiError>>;
@@ -294,16 +337,19 @@ impl ChunkSource for KafkaChunkSource {
         topic: &'a str,
         windows: &'a [PartitionRange],
         cap: usize,
-        _reaches_head: &'a HashSet<i32>,
+        wire_bytes_per_decoded_record: Option<u64>,
         cancelled: &'a AtomicBool,
         on_fetched: &'a mut (dyn FnMut(u64) + Send),
     ) -> BoxFuture<'a, Result<fetch::FetchOutcome, ApiError>> {
         Box::pin(crate::kafka::fetch::fetch_windows(
             &self.pool,
-            &self.cluster,
-            topic,
-            windows,
-            cap,
+            crate::kafka::fetch::WindowsRequest {
+                cluster: &self.cluster,
+                topic,
+                windows,
+                cap,
+                wire_bytes_per_decoded_record,
+            },
             cancelled,
             on_fetched,
         ))
@@ -314,7 +360,7 @@ async fn scan_chunk(
     source: &Arc<dyn ChunkSource>,
     topic: &str,
     windows: Vec<PartitionRange>,
-    reaches_head: HashSet<i32>,
+    wire_bytes_per_decoded_record: Option<u64>,
     cancelled: &Arc<AtomicBool>,
     live: LiveProgress,
 ) -> Result<(fetch::FetchOutcome, Vec<PartitionRange>), ApiError> {
@@ -334,7 +380,7 @@ async fn scan_chunk(
         }
     };
     let outcome = source
-        .fetch(topic, &windows, cap, &reaches_head, cancelled, &mut on_fetched)
+        .fetch(topic, &windows, cap, wire_bytes_per_decoded_record, cancelled, &mut on_fetched)
         .await?;
     Ok((outcome, windows))
 }
@@ -762,6 +808,7 @@ async fn page_loop(
         limit,
         filter,
         budget,
+        starts_a_new_scan,
     } = req;
     // Harden the caller's positions before anything else sees them —
     // they may come from a client-minted cursor (see the doc comment on
@@ -775,6 +822,15 @@ async fn page_loop(
     // only the first stalled chunk on a cold session pays the deadline
     // to discover it.
     let mut span_ceiling = warm.span_ceiling.unwrap_or(u64::MAX);
+    let mut wire_bytes_per_decoded_record = warm.wire_bytes_per_decoded_record;
+    let (mut chunk_records, mut stall_limit) = if starts_a_new_scan {
+        (FIRST_CHUNK_RECORDS, StallLimit::none())
+    } else {
+        (
+            warm.chunk_records.unwrap_or(FIRST_CHUNK_RECORDS),
+            warm.stall_limit,
+        )
+    };
     // The page's one monotonic progress gauge (see `gauge_advance`).
     let gauge = Arc::new(AtomicU64::new(0));
 
@@ -797,13 +853,16 @@ async fn page_loop(
         }
 
         let remaining_budget = budget - total_scanned;
+        let active = active_partitions(&cur_positions, &watermarks, direction);
         let span = chunk_span(
             &filter,
             limit_u64.saturating_sub(total_matches),
             remaining_budget,
-            active_partitions(&cur_positions, &watermarks, direction),
+            active,
             span_ceiling,
+            chunk_records,
         );
+        let ran_at_the_scan_target = filter.is_some() && span == scan_span(chunk_records, active);
         let windows = plan_chunk_windows(
             &cur_positions,
             &watermarks,
@@ -822,6 +881,8 @@ async fn page_loop(
             Some(l) => l.serve(direction, &windows),
             None => leftovers::Served::nothing(&windows),
         };
+        let offsets_in_chunk = range::total(&windows);
+        let offsets_fetched = range::total(&served.to_fetch);
         let live = LiveProgress {
             tx: tx.clone(),
             gauge: gauge.clone(),
@@ -829,25 +890,11 @@ async fn page_loop(
             base_matches: total_matches,
             budget,
         };
-        // A window that runs to the partition's head is the only place
-        // a `PartitionEOF` can legitimately end the scan (see the poll
-        // loop in `fetch`).
-        let reaches_head: HashSet<i32> = served
-            .to_fetch
-            .iter()
-            .filter(|w| {
-                watermarks
-                    .iter()
-                    .find(|(p, _, _)| *p == w.partition)
-                    .is_some_and(|&(_, _, hi)| w.end >= hi)
-            })
-            .map(|w| w.partition)
-            .collect();
         let (outcome, windows) = match scan_chunk(
             &source,
             &topic,
             served.to_fetch,
-            reaches_head,
+            wire_bytes_per_decoded_record,
             &cancelled,
             live,
         )
@@ -865,6 +912,8 @@ async fn page_loop(
                         records,
                         complete,
                         last_error: outcome.last_error,
+                        wire_bytes_per_decoded_record: outcome.wire_bytes_per_decoded_record,
+                        took: outcome.took,
                     },
                     windows,
                 )
@@ -875,6 +924,9 @@ async fn page_loop(
             }
         };
 
+        let fetch_took = outcome.took;
+        wire_bytes_per_decoded_record = outcome.wire_bytes_per_decoded_record;
+        let decoded_record_bytes = decoded_bytes_per_record(&outcome.records);
         let chunk_broker_error = outcome.last_error.clone();
         let delivered = outcome.records.len() as u64;
         let fetched_windows = windows.len();
@@ -926,10 +978,19 @@ async fn page_loop(
             // The deadline cut delivery short, so nothing here can be
             // trusted yet — but that is a measurement of the link, not
             // an anomaly: retry this same chunk asking only for what it
-            // just delivered (see `reduced_span`). Positions, budget and
-            // and the budget all stay put; only the span comes down.
+            // just delivered (see `reduced_span`). Positions and the budget
+            // stay put; the span comes down, and so does the scan's chunk
+            // when this one ran at the scan target.
             if let Some(next) = reduced_span(span, delivered, fetched_windows) {
                 span_ceiling = next;
+                if ran_at_the_scan_target {
+                    let chunk_records_that_stalled = chunk_records;
+                    chunk_records = chunk_records_after_a_stall(chunk_records_that_stalled);
+                    stall_limit = stall_limit.after_a_stall(Stall {
+                        chunk_records_that_stalled,
+                        chunk_records_from_now_on: chunk_records,
+                    });
+                }
                 continue 'chunks;
             }
             // Truthful about WHOSE deadline this is (see
@@ -943,8 +1004,22 @@ async fn page_loop(
 
         // This chunk did not stall, so let the ceiling recover from any
         // earlier stall (see `grown_span`).
-        if span_ceiling < CHUNK_RECORDS {
-            span_ceiling = grown_span(span_ceiling, span, delivered);
+        let recovery_limit = stall_recovery_limit(chunk_records);
+        if span_ceiling < recovery_limit {
+            span_ceiling = grown_span(span_ceiling, span, delivered, recovery_limit);
+        }
+        if ran_at_the_scan_target {
+            let estimated_whole_chunk_time = whole_chunk_fetch_time(fetch_took, offsets_fetched, offsets_in_chunk);
+            let fetched_from_the_broker = estimated_whole_chunk_time.is_some();
+            if fetched_from_the_broker {
+                stall_limit = stall_limit.after_a_clean_chunk(chunk_records);
+            }
+            chunk_records = grown_chunk_records(
+                chunk_records,
+                estimated_whole_chunk_time,
+                decoded_record_bytes,
+                stall_limit.largest_chunk_allowed,
+            );
         }
         total_scanned += charge_budget(&cur_positions, &new_positions);
         total_matches += taken.matches.len() as u64;
@@ -989,499 +1064,12 @@ async fn page_loop(
         topic,
         leftovers: carried,
         span_ceiling: Some(span_ceiling),
+        wire_bytes_per_decoded_record,
+        chunk_records: Some(chunk_records),
+        stall_limit,
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-    use std::sync::atomic::AtomicUsize;
-
-    /// An in-memory topic and a fetch that behaves like the real one:
-    /// delivers a window's records in ASCENDING offset order (as Kafka
-    /// does), honours `cap`, and — when told to — cuts a window short and
-    /// leaves it out of `complete`, which is exactly what the fetch deadline
-    /// does on a loaded or slow link. That last part is the state a live
-    /// broker only produces under load, and the reason page-to-page bugs
-    /// used to be irreproducible.
-    struct ScriptedSource {
-        by_partition: HashMap<i32, Vec<(i64, i64)>>, // offset, timestamp
-        /// Records one fetch may deliver before its deadline expires; 0 for
-        /// an unbounded link. Windows past that budget come back short and
-        /// are NOT marked complete — exactly what the fetch deadline does.
-        deliver_cap: usize,
-        calls: AtomicUsize,
-    }
-
-    impl ScriptedSource {
-        /// `n` records round-robined across `partitions`, timestamps
-        /// strictly increasing with the record index so the expected global
-        /// order is unambiguous.
-        fn round_robin(
-            n: i64,
-            partitions: i32,
-            deliver_cap: usize,
-        ) -> (Self, Vec<(i32, i64, i64)>) {
-            let mut by_partition: HashMap<i32, Vec<(i64, i64)>> = HashMap::new();
-            let mut next_offset: HashMap<i32, i64> = HashMap::new();
-            for i in 0..n {
-                let p = (i % partitions as i64) as i32;
-                let offset = next_offset.entry(p).or_insert(0);
-                by_partition
-                    .entry(p)
-                    .or_default()
-                    .push((*offset, 1_000 + i));
-                // Every fourth offset is a hole — transaction markers and
-                // compacted tombstones leave exactly this shape, and the
-                // window arithmetic has to survive it.
-                *offset += if i % 4 == 0 { 2 } else { 1 };
-            }
-            let watermarks = (0..partitions).map(|p| (p, 0, next_offset[&p])).collect();
-            (
-                Self {
-                    by_partition,
-                    deliver_cap,
-                    calls: AtomicUsize::new(0),
-                },
-                watermarks,
-            )
-        }
-
-        fn value(partition: i32, offset: i64) -> String {
-            format!("p{partition}-o{offset}")
-        }
-    }
-
-    impl ChunkSource for ScriptedSource {
-        fn fetch<'a>(
-            &'a self,
-            _topic: &'a str,
-            windows: &'a [PartitionRange],
-            cap: usize,
-            _reaches_head: &'a HashSet<i32>,
-            _cancelled: &'a AtomicBool,
-            on_fetched: &'a mut (dyn FnMut(u64) + Send),
-        ) -> BoxFuture<'a, Result<fetch::FetchOutcome, ApiError>> {
-            Box::pin(async move { self.fetch_sync(windows, cap, on_fetched) })
-        }
-    }
-
-    impl ScriptedSource {
-        fn fetch_sync(
-            &self,
-            windows: &[PartitionRange],
-            cap: usize,
-            on_fetched: &mut (dyn FnMut(u64) + Send),
-        ) -> Result<fetch::FetchOutcome, ApiError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let mut budget = if self.deliver_cap == 0 {
-                usize::MAX
-            } else {
-                self.deliver_cap
-            };
-            let mut records = Vec::new();
-            let mut complete = HashSet::new();
-            for w in windows {
-                let in_window: Vec<(i64, i64)> = self.by_partition[&w.partition]
-                    .iter()
-                    .copied()
-                    .filter(|(o, _)| *o >= w.start && *o < w.end)
-                    .collect();
-                // A window is delivered LOW offset first (as Kafka does), so
-                // a short delivery is missing exactly the offset a `Back`
-                // page needs in order to trust it.
-                let take = in_window.len().min(budget);
-                budget -= take;
-                let whole = take == in_window.len();
-                for (offset, ts) in in_window.into_iter().take(take) {
-                    records.push(RawRecord {
-                        partition: w.partition,
-                        offset,
-                        timestamp_ms: Some(ts),
-                        key: None,
-                        value: Some(Self::value(w.partition, offset).into_bytes()),
-                        headers: Vec::new(),
-                    });
-                }
-                if whole {
-                    complete.insert(w.partition);
-                }
-            }
-            records.truncate(cap);
-            on_fetched(records.len() as u64);
-            Ok(fetch::FetchOutcome {
-                records,
-                complete,
-                last_error: None,
-            })
-        }
-    }
-
-    fn test_handle() -> Arc<ClusterHandle> {
-        Arc::new(
-            ClusterHandle::connect(crate::config::ClusterConfig {
-                name: "scripted".into(),
-                bootstrap: "127.0.0.1:1".into(),
-                broker_call_stats_ms: 0,
-                sasl: None,
-                schema_registry: None,
-                actions: Default::default(),
-            })
-            .expect("a lazy client, never connected in these tests"),
-        )
-    }
-
-    /// Walks a whole topic page by page through `page_loop`, following each
-    /// page's own resume cursor exactly as the API does, and returns every
-    /// value it emitted in order.
-    async fn walk_pages(
-        source: Arc<dyn ChunkSource>,
-        watermarks: Vec<(i32, i64, i64)>,
-        limit: usize,
-    ) -> Vec<String> {
-        let handle = test_handle();
-        let mut positions: Vec<(i32, i64)> = watermarks.iter().map(|&(p, _, hi)| (p, hi)).collect();
-        let mut seen = Vec::new();
-        // Pages inherit the previous page's carried state through the pooled
-        // session — its unshown records and its learned span. Modelling that
-        // matters: it is the difference between the loop as unit-tested and
-        // the loop as it actually runs.
-        let mut warm = fetch::WarmPage::cold("scripted-topic");
-        for _ in 0..200 {
-            let (tx, mut rx) = mpsc::channel::<TimelineEvent>(256);
-            let req = PageRequest {
-                positions: positions.clone(),
-                watermarks: watermarks.clone(),
-                direction: Direction::Back,
-                limit,
-                filter: None,
-                budget: 1_000_000,
-            };
-            let ended = page_loop(
-                tx,
-                Arc::new(AtomicBool::new(false)),
-                handle.clone(),
-                "scripted-topic".into(),
-                req,
-                source.clone(),
-                warm,
-            )
-            .await;
-            let Some(carried) = ended else {
-                panic!("the page must not error");
-            };
-            warm = carried;
-            let mut cursor = None;
-            let mut exhausted = false;
-            while let Ok(event) = rx.try_recv() {
-                match event {
-                    TimelineEvent::Match(m) => {
-                        seen.push(m.value.as_ref().map(|v| v.text.clone()).unwrap_or_default());
-                    }
-                    TimelineEvent::PageEnd {
-                        cursor: c,
-                        exhausted: e,
-                    } => {
-                        cursor = c;
-                        exhausted = e;
-                    }
-                    _ => {}
-                }
-            }
-            if exhausted {
-                return seen;
-            }
-            let cursor = cursor.expect("a page that is not exhausted must resume");
-            positions = Cursor::decode(&cursor).expect("our own cursor").positions;
-        }
-        panic!("the walk never reached the end of the topic");
-    }
-
-    /// THE invariant, driven deterministically (owner ruling 2026-08-28:
-    /// "we can't skip messages or duplicate them in the view"). Every page
-    /// size, every partition count, and — crucially — with the fetch cut
-    /// short on a schedule, which is what a loaded broker does and what made
-    /// this class of bug irreproducible before this seam existed.
-    #[tokio::test]
-    async fn a_paged_walk_yields_every_record_exactly_once_even_when_fetches_come_up_short() {
-        for partitions in [1, 3, 6] {
-            for limit in [1, 7, 40] {
-                for deliver_cap in [0, 9, 23] {
-                    let (source, watermarks) =
-                        ScriptedSource::round_robin(120, partitions, deliver_cap);
-                    let expected: Vec<String> = {
-                        let mut all: Vec<(i64, i32, i64)> = source
-                            .by_partition
-                            .iter()
-                            .flat_map(|(p, recs)| recs.iter().map(move |&(o, ts)| (ts, *p, o)))
-                            .collect();
-                        all.sort_by(|a, b| b.cmp(a)); // newest first
-                        all.into_iter()
-                            .map(|(_, p, o)| ScriptedSource::value(p, o))
-                            .collect()
-                    };
-                    let seen = walk_pages(Arc::new(source), watermarks, limit).await;
-                    let unique: HashSet<&String> = seen.iter().collect();
-                    assert_eq!(
-                        unique.len(),
-                        seen.len(),
-                        "duplicates with partitions={partitions} limit={limit} deliver_cap={deliver_cap}"
-                    );
-                    assert_eq!(
-                        seen, expected,
-                        "skips or reordering with partitions={partitions} limit={limit} deliver_cap={deliver_cap}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// Progress now flows from two producers with different bases — the
-    /// fetch loop (records received so far) and the merge loop (records
-    /// popped plus prior chunks' offset-based charge). The two counts can
-    /// disagree (untrusted partial streams get truncated before merging), so
-    /// every emission funnels through one monotonic gauge: a reader must
-    /// never see the scanned number go backwards.
-    #[test]
-    fn progress_gauge_only_reports_strictly_increasing_values() {
-        let last = AtomicU64::new(0);
-        assert_eq!(gauge_advance(&last, 2_000), Some(2_000));
-        assert_eq!(gauge_advance(&last, 2_000), None, "repeat is suppressed");
-        assert_eq!(
-            gauge_advance(&last, 1_500),
-            None,
-            "regression is suppressed"
-        );
-        assert_eq!(gauge_advance(&last, 2_001), Some(2_001));
-    }
-
-    /// A chunk's closing progress always emits (it carries the fresh match
-    /// count), but its scanned value is clamped to the gauge's maximum so a
-    /// truncated merge can't publish a smaller number than the fetch loop
-    /// already reported.
-    #[test]
-    fn progress_gauge_settle_never_goes_backwards_but_always_answers() {
-        let last = AtomicU64::new(0);
-        assert_eq!(gauge_advance(&last, 5_000), Some(5_000));
-        assert_eq!(
-            gauge_settle(&last, 4_200),
-            5_000,
-            "clamped up to what was already shown"
-        );
-        assert_eq!(gauge_settle(&last, 6_000), 6_000);
-        assert_eq!(gauge_advance(&last, 5_500), None, "settle raised the floor");
-    }
-
-    /// Two mid-chunk progress emissions in the SAME chunk must report
-    /// strictly increasing `scanned` values. The trap this pins: a counter
-    /// reset to 0 after each emission makes both emits report
-    /// `total_scanned + 2000` — an identical number, i.e. a progress bar
-    /// that visibly freezes mid-chunk.
-    #[test]
-    fn mid_chunk_progress_fires_every_2000_and_never_repeats_within_a_chunk() {
-        assert_eq!(mid_chunk_progress(0, 1_999), None);
-        let first = mid_chunk_progress(0, 2_000);
-        assert_eq!(first, Some(2_000));
-        assert_eq!(mid_chunk_progress(0, 3_999), None);
-        let second = mid_chunk_progress(0, 4_000);
-        assert_eq!(second, Some(4_000));
-        assert_ne!(
-            first, second,
-            "consecutive mid-chunk emissions in one chunk must not repeat the same scanned value"
-        );
-    }
-
-    #[test]
-    fn mid_chunk_progress_scanned_includes_every_earlier_chunks_charge() {
-        // `total_scanned` (prior chunks' real, offset-based charge) plus how
-        // far this chunk has gotten so far — not just this chunk's count.
-        assert_eq!(mid_chunk_progress(10_000, 2_000), Some(12_000));
-    }
-
-    /// A chunk asks for a fixed number of RECORDS, split across the
-    /// partitions it is scanning — not a fixed span per partition (owner
-    /// ruling 2026-08-28, from measurement). The old per-partition span
-    /// meant one chunk asked for 30× more on a 30-partition topic than on a
-    /// 2-partition one, which on a real link could not be delivered inside
-    /// the fetch deadline: every such chunk stalled, measured itself, and
-    /// retried — paying a full deadline to learn what arithmetic already
-    /// knew.
-    #[test]
-    fn a_chunk_asks_for_the_same_record_count_however_many_partitions() {
-        let big_budget = 1_000_000;
-        // A filtered chunk: its size is the scan's, not the page's.
-        let filter = Some(filter::Filter::parse("contains", "x", None, None).unwrap());
-        let per = |partitions: u64| chunk_span(&filter, 100, big_budget, partitions, u64::MAX);
-        assert_eq!(per(1), CHUNK_RECORDS);
-        assert_eq!(per(2) * 2, CHUNK_RECORDS);
-        assert_eq!(per(20) * 20, CHUNK_RECORDS);
-        // Never below one record per partition, however wide the topic.
-        assert_eq!(per(CHUNK_RECORDS * 4), 1);
-    }
-
-    /// A measured ceiling still wins over the default.
-    #[test]
-    fn chunk_span_still_respects_the_measured_ceiling() {
-        assert_eq!(
-            chunk_span(&None, 100, 1_000_000, 2, 37),
-            37,
-            "a measured ceiling caps the span"
-        );
-    }
-
-    /// An unfiltered chunk asks every partition for the rows it still
-    /// needs. That is `rows × partitions` records fetched to show `rows` —
-    /// deliberate: it is the depth at which the merge can order what it
-    /// holds, so the page completes in ONE fetch, and with a consumer built
-    /// per fetch (the only discipline that never skips records) a second
-    /// fetch costs far more than the records it would save.
-    #[test]
-    fn an_unfiltered_chunk_asks_each_partition_for_the_rows_still_needed() {
-        let span =
-            |partitions: u64, rows: u64| chunk_span(&None, rows, 1_000_000, partitions, u64::MAX);
-        assert_eq!(span(30, 100), 100, "depth does not shrink with width");
-        assert_eq!(span(1, 100), 100);
-        assert_eq!(span(6, 25), 25);
-    }
-
-    /// A stalled chunk is a MEASUREMENT, not an anomaly: the link delivered
-    /// `delivered` records inside the fetch deadline, so the retry asks for
-    /// a span that size (less a margin) instead of erroring. Owner report
-    /// 2026-08-27: a filtered scan on a ~180 rec/s link asked for ~1,966
-    /// records per partition, got 1,021 in 10s, and every window was
-    /// discarded as untrusted (a `Back` window's position-adjacent offset
-    /// arrives LAST) — reported to the user as a bare "fetch deadline".
-    #[test]
-    fn a_stalled_chunk_retries_with_the_span_the_link_actually_delivered() {
-        // 1021 records across 2 windows ⇒ ~510 per partition, ×3/4 margin.
-        assert_eq!(reduced_span(5_000, 1_021, 2), Some(382));
-    }
-
-    #[test]
-    fn a_stalled_chunk_that_delivered_nothing_makes_one_last_minimal_attempt() {
-        assert_eq!(reduced_span(4_000, 0, 2), Some(1));
-    }
-
-    /// The retry loop must converge even when the measurement is useless
-    /// (more delivered than asked for, yet nothing trustworthy): every
-    /// retry at least halves the span.
-    #[test]
-    fn a_stalled_chunk_always_at_least_halves_the_span() {
-        assert_eq!(reduced_span(100, 10_000, 1), Some(50));
-        assert_eq!(reduced_span(4_000, 10_000, 1), Some(2_000));
-    }
-
-    /// A stalled span must be able to recover, or one hiccup leaves the page
-    /// crawling for good (measured: a scan collapsed to one record per
-    /// partition per fetch and read 44 records in 160s).
-    #[test]
-    fn a_chunk_that_filled_its_window_lets_the_span_recover() {
-        // Delivered essentially everything asked for ⇒ the link can take more.
-        assert_eq!(grown_span(100, 100, 100), 200);
-        assert_eq!(
-            grown_span(100, 100, 85),
-            200,
-            "close enough counts as filled"
-        );
-        // Came up short ⇒ hold where we are, do not push a struggling link.
-        assert_eq!(grown_span(100, 100, 40), 100);
-        // Never past what an unstalled page would ask for anyway.
-        assert_eq!(
-            grown_span(CHUNK_RECORDS, CHUNK_RECORDS, CHUNK_RECORDS),
-            CHUNK_RECORDS
-        );
-    }
-
-    /// A slow link should crawl, not fail: adaptation keeps going down to a
-    /// single record per partition, and only a link that cannot deliver even
-    /// that gets the error.
-    #[test]
-    fn a_stalled_chunk_keeps_adapting_down_to_one_record_before_giving_up() {
-        assert_eq!(reduced_span(7, 0, 3), Some(1), "a small span still adapts");
-        assert_eq!(reduced_span(2, 0, 1), Some(1));
-        assert_eq!(
-            reduced_span(1, 0, 1),
-            None,
-            "one record and still nothing: that is an error"
-        );
-    }
-
-    /// Nothing taken, a genuinely incomplete (short-read) window, not
-    /// cancelled ⇒ a real "no progress" condition that must surface as an
-    /// error.
-    #[test]
-    fn page_made_no_progress_true_when_nothing_taken_and_a_window_is_incomplete() {
-        assert!(page_made_no_progress(true, true, false));
-    }
-
-    #[test]
-    fn page_made_no_progress_false_when_something_was_taken() {
-        assert!(!page_made_no_progress(false, true, false));
-    }
-
-    /// The case that keeps healthy topics quiet: nothing taken, but every
-    /// window was scanned to *completion* — e.g. a chunk whose only content
-    /// was legitimate holes (transaction control records, compaction).
-    /// That's confirmed, not suspicious, and must never be an error.
-    #[test]
-    fn page_made_no_progress_false_when_every_window_is_complete() {
-        assert!(!page_made_no_progress(true, false, false));
-    }
-
-    #[test]
-    fn page_made_no_progress_false_when_cancelled() {
-        // A client disconnect mid-scan can legitimately leave nothing taken;
-        // that's not a broker anomaly and must not be reported as one.
-        assert!(!page_made_no_progress(true, true, true));
-    }
-
-    /// `page_made_no_progress` trips on OUR OWN `fetch_ranges_blocking`
-    /// deadline/cap leaving a window incomplete — the broker itself may be
-    /// perfectly healthy. The message must own that, never blame Kafka for
-    /// going silent.
-    #[test]
-    fn no_progress_message_blames_our_own_deadline_not_kafka() {
-        let msg = no_progress_message();
-        assert_eq!(
-            msg,
-            "the cluster didn't return new records within the fetch deadline"
-        );
-        assert!(
-            !msg.to_lowercase().contains("kafka"),
-            "must not attribute a stall under our own deadline to Kafka going quiet: {msg:?}"
-        );
-    }
-
-    /// The message owns our deadline — the wire CODE must too. `kafka_error`
-    /// and `kafka_timeout` both render under the frontend's "Kafka
-    /// unreachable" headline (`describeError`), which would sit directly
-    /// above a message saying the deadline was ours: contradictory. A stall
-    /// gets its own code, which the frontend renders headline-free.
-    #[test]
-    fn no_progress_error_code_never_renders_as_kafka_unreachable() {
-        let err = no_progress_error("prod", None);
-        assert_eq!(err.code, "fetch_deadline");
-        assert_eq!(err.message, no_progress_message());
-        assert_eq!(err.cluster.as_deref(), Some("prod"));
-        assert!(err.retriable, "a stalled fetch is worth retrying");
-    }
-
-    /// A deadline that expired while the broker kept ERRORING names the
-    /// error — a bare timeout would hide a refusal behind our own cap
-    /// (owner ruling 2026-08-25).
-    #[test]
-    fn no_progress_error_names_the_broker_error_it_kept_seeing() {
-        let err = no_progress_error(
-            "prod",
-            Some("Message consumption error: NotLeaderForPartition"),
-        );
-        assert_eq!(err.code, "fetch_deadline");
-        assert!(
-            err.message.contains("NotLeaderForPartition"),
-            "the repeated broker error must be named: {}",
-            err.message
-        );
-        assert!(err.message.contains(no_progress_message()));
-    }
-}
+#[path = "engine_tests.rs"]
+mod tests;

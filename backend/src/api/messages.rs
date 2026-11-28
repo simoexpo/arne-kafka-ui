@@ -137,6 +137,12 @@ enum PositionSource {
     FromAnchor(TimelineAnchorInput),
 }
 
+impl PositionSource {
+    fn starts_a_new_scan(&self) -> bool {
+        matches!(self, PositionSource::FromAnchor(_))
+    }
+}
+
 fn parse_direction(params: &TimelineParams) -> Result<timeline::Direction, ApiError> {
     match params.direction.as_str() {
         "back" => Ok(timeline::Direction::Back),
@@ -266,6 +272,7 @@ pub async fn timeline_sse(
             // failure in this handler, which surfaces as a structured
             // in-stream error instead. Left as-is.
             let handle = state.registry.get(&cluster)?;
+            let starts_a_new_scan = source.starts_a_new_scan();
 
             // One watermarks round trip per page request either way: an anchor
             // page needs them to resolve positions, a cursor page needs them
@@ -324,6 +331,7 @@ pub async fn timeline_sse(
                         limit,
                         filter,
                         budget,
+                        starts_a_new_scan,
                     };
                     let (rx, cancel) = timeline::run_page(handle, topic, req);
                     (rx, CancelOnDrop(cancel))
@@ -360,6 +368,20 @@ pub async fn tail_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_from_an_anchor_starts_a_new_scan() {
+        let source = PositionSource::FromAnchor(TimelineAnchorInput::Latest);
+
+        assert!(source.starts_a_new_scan());
+    }
+
+    #[test]
+    fn a_page_from_a_cursor_continues_the_scan_it_came_from() {
+        let source = PositionSource::FromCursor(vec![(0, 42)]);
+
+        assert!(!source.starts_a_new_scan());
+    }
 
     fn params() -> TimelineParams {
         TimelineParams {

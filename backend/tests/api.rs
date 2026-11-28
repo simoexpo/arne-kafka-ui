@@ -2349,6 +2349,47 @@ async fn timeline_first_page_is_globally_ordered_and_paginates_back() {
 }
 
 #[tokio::test]
+async fn a_filtered_scan_grows_its_chunk_on_a_real_broker_and_finds_every_match_once_in_order() {
+    let bootstrap = start_kafka().await;
+    create_topic(&bootstrap, "growing-scan-topic", 2).await;
+    let enough_for_a_first_chunk_a_doubled_one_and_a_remainder = 7_000i64;
+    let records: Vec<(i32, String, String, i64)> = (0..enough_for_a_first_chunk_a_doubled_one_and_a_remainder)
+        .map(|i| {
+            let value = if i % 100 == 0 { format!("needle-{i}") } else { format!("hay-{i}") };
+            ((i % 2) as i32, format!("k{i}"), value, 1_000 + i)
+        })
+        .collect();
+    produce_at_many_at_once(&bootstrap, "growing-scan-topic", &records).await;
+    let state = state_for(&bootstrap, vec![]);
+
+    let events = collect_sse(
+        app(state),
+        "/api/clusters/test/topics/growing-scan-topic/timeline?direction=back&limit=100&anchor=latest&filter=value_contains&q=needle",
+        500,
+    )
+    .await;
+
+    let found: Vec<String> = events
+        .iter()
+        .filter(|(name, _)| name == "match")
+        .map(|(_, m)| m["value"]["text"].as_str().unwrap().to_string())
+        .collect();
+    let every_needle_newest_first: Vec<String> = (0..enough_for_a_first_chunk_a_doubled_one_and_a_remainder)
+        .rev()
+        .filter(|i| i % 100 == 0)
+        .map(|i| format!("needle-{i}"))
+        .collect();
+    assert_eq!(found, every_needle_newest_first);
+    let (_, end) = events.iter().find(|(name, _)| name == "page_end").unwrap();
+    assert_eq!(end["exhausted"], true);
+    // Leftovers make alternate chunks fetch a single partition, so chunks
+    // that never grew past 2,000 records need 7 fetches for this topic.
+    let fetches_if_no_chunk_grew = 7;
+    let fetches = arne::kafka::fetch::fetch_call_count("growing-scan-topic");
+    assert!(fetches < fetches_if_no_chunk_grew, "{fetches} fetches");
+}
+
+#[tokio::test]
 async fn timeline_beginning_forward_reaches_exhaustion() {
     let bootstrap = start_kafka().await;
     create_topic(&bootstrap, "tl-fwd-topic", 1).await;
@@ -4297,10 +4338,13 @@ async fn fetch_windows_reports_cumulative_progress_while_fetching() {
     let mut seen: Vec<u64> = Vec::new();
     fetch_windows(
         &handle.read_pool,
-        "test",
-        topic,
-        std::slice::from_ref(&range),
-        usize::MAX,
+        arne::kafka::fetch::WindowsRequest {
+            cluster: "test",
+            topic,
+            windows: std::slice::from_ref(&range),
+            cap: usize::MAX,
+            wire_bytes_per_decoded_record: None,
+        },
         &cancelled,
         &mut |n| seen.push(n),
     )
@@ -4336,10 +4380,13 @@ async fn fetch_names_a_broker_refusal_immediately_instead_of_blaming_the_deadlin
     };
     let err = fetch_windows(
         &handle.read_pool,
-        "test",
-        "no-such-topic-anywhere",
-        std::slice::from_ref(&range),
-        10,
+        arne::kafka::fetch::WindowsRequest {
+            cluster: "test",
+            topic: "no-such-topic-anywhere",
+            windows: std::slice::from_ref(&range),
+            cap: 10,
+            wire_bytes_per_decoded_record: None,
+        },
         &cancelled,
         &mut |_| {},
     )
