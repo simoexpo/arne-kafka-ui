@@ -12,10 +12,10 @@ vi.mock('../api/client', async (importOriginal) => ({
   getTopicConsumers: vi.fn().mockResolvedValue({ topic: 'orders', groups: [], unchecked: [], as_of: 0 }),
   getThroughput: vi.fn().mockResolvedValue({ topic: 'orders', samples: [], as_of: null }),
   getClusters: vi.fn().mockResolvedValue({
-    clusters: [{ name: 'prod', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, editable: true }],
+    clusters: [{ name: 'prod', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: true, publish: true } }],
     version: null,
   }),
-  publishCheck: vi.fn().mockResolvedValue({ editable: true, schema: { key: null, value: null }, blocked: null, as_of: 0 }),
+  publishCheck: vi.fn().mockResolvedValue({ actions: { reset_offsets: true, publish: true }, schema: { key: null, value: null }, blocked: null, as_of: 0 }),
 }))
 
 // The default tab is Messages, which mounts a Timeline that opens a real
@@ -50,10 +50,10 @@ describe('TopicDetailView', () => {
     expect(screen.getByRole('dialog', { name: 'publish messages' })).toBeInTheDocument()
   })
 
-  it('has no publish button on a read-only cluster', async () => {
+  it('has no publish button on a cluster that only opted into offset resets', async () => {
     vi.mocked(client.getTopicDetail).mockResolvedValue(detail)
     vi.mocked(client.getClusters).mockResolvedValueOnce({
-      clusters: [{ name: 'prod', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, editable: false }],
+      clusters: [{ name: 'prod', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: true, publish: false } }],
       version: null,
     })
     await renderWithRouter(<TopicDetailView cluster="prod" topic="orders" />)

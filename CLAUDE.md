@@ -1,10 +1,10 @@
 # Arne — Kafka UI
 
 Fast, reliable Kafka UI for developers: topic monitoring + message lookup.
-Read-only by default; a cluster that opts in with `editable: true` may have
-its consumer group offsets reset and messages published, always after a
-preview, never on a topic whose subject holds a schema. Every such page also
-hands out the equivalent kafka-cli command. The code and its tests are the
+Read-only by default; a cluster opts into each action on its own
+(`actions.reset_offsets`, `actions.publish`): offsets are reset only after a
+preview, messages are never published on a topic whose subject holds a
+schema, and the group page always hands out the kafka-cli reset command. The code and its tests are the
 specification — there is no separate design document to keep in sync.
 
 ## Stack

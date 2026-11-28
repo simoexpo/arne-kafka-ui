@@ -53,7 +53,7 @@ describe('PaletteView', () => {
 describe('CommandPalette', () => {
   beforeEach(() => {
     vi.mocked(client.getClusters).mockResolvedValue({
-      clusters: [{ name: 'prod', status: 'healthy', broker_count: 3, error: null, bootstrap: 'b:9092', sasl: null, editable: false }],
+      clusters: [{ name: 'prod', status: 'healthy', broker_count: 3, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false } }],
       version: null,
     })
     vi.mocked(client.getTopics).mockResolvedValue({

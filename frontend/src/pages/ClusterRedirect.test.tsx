@@ -18,7 +18,7 @@ describe('ClusterRedirect', () => {
 
   it('redirects to the first configured cluster once loaded', async () => {
     vi.mocked(client.getClusters).mockResolvedValue({
-      clusters: [{ name: 'prod', status: 'healthy', broker_count: 3, error: null, bootstrap: 'b:9092', sasl: null, editable: false }],
+      clusters: [{ name: 'prod', status: 'healthy', broker_count: 3, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false } }],
       version: null,
     })
     const { router } = await renderWithRouter(<ClusterRedirect />, { initialPath: '/' })

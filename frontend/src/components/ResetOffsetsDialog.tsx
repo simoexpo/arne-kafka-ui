@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
 import { previewReset, resetOffsets } from '../api/client'
-import type { ResetOffset, ResetPreview } from '../api/types'
+import type { ClusterActions, ResetOffset, ResetPreview } from '../api/types'
 import { CopyButton } from './CopyButton'
+import { ConfirmButton } from './ConfirmButton'
 import { DialogTitle } from './DialogTitle'
 import { DateTimePicker } from './DateTimePicker'
 import { type Connection, type ResetTarget, clientProperties, resetOffsetsCommand, resetOffsetsCsv } from '../lib/kafkaCli'
@@ -10,6 +11,10 @@ import { useCliFlavour } from '../lib/cliFlavour'
 import { CliFlavourToggle } from './CliFlavourToggle'
 
 type Kind = ResetTarget['to']
+// What the preview is asked for: a CLI-expressible target, or "where the
+// group is now" — the offset option before a number is typed, so the rows
+// are there to edit at once.
+type PreviewTarget = ResetTarget | { to: 'committed' }
 
 const KINDS: { kind: Kind; label: string }[] = [
   { kind: 'earliest', label: 'the earliest offset' },
@@ -32,7 +37,7 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
   cluster: string
   group: string
   topics: string[]
-  connection: (Connection & { editable: boolean }) | undefined
+  connection: (Connection & { actions: ClusterActions }) | undefined
   onClose: () => void
   onDone: () => void
 }) {
@@ -46,16 +51,19 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
   // Typed numbers settle before they are previewed; a click is immediate.
   const offset = Number.parseInt(useDebounced(offsetText), 10)
   const ms = Number.parseInt(useDebounced(msText), 10)
-  const target: ResetTarget | null =
+  const target: PreviewTarget | null =
     kind === 'earliest' ? { to: 'earliest' }
     : kind === 'latest' ? { to: 'latest' }
-    : kind === 'offset' ? (Number.isFinite(offset) ? { to: 'offset', offset } : null)
+    : kind === 'offset' ? (Number.isFinite(offset) ? { to: 'offset', offset } : { to: 'committed' })
     : Number.isFinite(ms) ? { to: 'timestamp', timestamp_ms: ms } : null
 
   const previewQuery = useQuery({
     queryKey: ['reset-preview', cluster, group, target, topic],
     queryFn: ({ signal }) => previewReset(cluster, group, { ...target!, topic }, signal),
     enabled: target !== null,
+    // The rows stay while the next preview loads (marked "previewing…");
+    // the apply button waits for it, so stale rows can never be applied.
+    placeholderData: keepPreviousData,
   })
   const preview: ResetPreview | null = previewQuery.data ?? null
   const rows = (preview?.rows ?? []).map((r) => {
@@ -74,11 +82,13 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
     set(v)
   }
 
+  // Nothing to apply while the targets are just the committed positions.
+  const moves = target !== null && (target.to !== 'committed' || edited)
   const canApply =
-    preview !== null && preview.blocked === null && !previewQuery.isFetching && !apply.isPending
+    moves && preview !== null && preview.blocked === null && !previewQuery.isFetching && !apply.isPending
     && rows.every((r) => Number.isFinite(r.target))
-  const command = connection && target
-    ? resetOffsetsCommand(connection, group, topic, edited ? { to: 'file', file: 'reset.csv' } : target, flavour)
+  const command = connection && target && moves
+    ? resetOffsetsCommand(connection, group, topic, edited ? { to: 'file', file: 'reset.csv' } : (target as ResetTarget), flavour)
     : null
 
   return (
@@ -141,23 +151,22 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
               {topics.map((t) => <option key={t} value={t}>{t}</option>)}
             </select>
           </label>
-          {connection?.editable && (
+          {connection?.actions.reset_offsets && (
             <div data-testid="reset-actions">
-              <button
-                type="button"
+              <ConfirmButton
+                key={offsets.map((o) => `${o.topic}/${o.partition}=${o.offset}`).join(',')}
+                label="Reset offsets"
+                confirmLabel={`Confirm: reset ${rows.length} partition${rows.length === 1 ? '' : 's'}`}
                 disabled={!canApply}
-                onClick={() => apply.mutate(offsets)}
-                className="rounded bg-amber-600 px-3 py-1 text-white hover:bg-amber-700 disabled:opacity-50"
-              >
-                Reset offsets
-              </button>
+                onConfirm={() => apply.mutate(offsets)}
+              />
             </div>
           )}
           {previewQuery.error && <p className="text-red-600 dark:text-red-400">{previewQuery.error.message}</p>}
           {apply.error && <p className="text-red-600 dark:text-red-400">{apply.error.message}</p>}
           {preview && (
             <>
-              {connection?.editable && preview.blocked && <p className="text-amber-700 dark:text-amber-300">{preview.blocked}</p>}
+              {connection?.actions.reset_offsets && preview.blocked && <p className="text-amber-700 dark:text-amber-300">{preview.blocked}</p>}
               <div className="mb-1 flex items-center gap-2 text-xs text-zinc-500">
                 preview
                 {previewQuery.isFetching && <span>previewing…</span>}
@@ -213,7 +222,7 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
             <span className="ml-auto"><CliFlavourToggle /></span>
           </div>
           <pre data-testid="cli-command" className="whitespace-pre-wrap break-all rounded bg-zinc-100 p-2 font-mono text-xs dark:bg-zinc-900">
-            {command ?? (connection ? 'complete the target above' : 'connection details not loaded yet')}
+            {command ?? (connection ? 'type an offset above, or edit a target in the preview' : 'connection details not loaded yet')}
           </pre>
           {edited && (
             <>

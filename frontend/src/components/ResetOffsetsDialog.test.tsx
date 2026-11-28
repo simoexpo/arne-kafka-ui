@@ -11,10 +11,19 @@ vi.mock('../api/client', async (importOriginal) => ({
   resetOffsets: vi.fn(),
 }))
 
+
+// Two deliberate clicks, with the double-click guard waited out between them.
+const confirm = async (name: string) => {
+  await userEvent.click(screen.getByRole('button', { name }))
+  await new Promise((r) => setTimeout(r, 650))
+  await userEvent.click(screen.getByRole('button', { name: /^Confirm: / }))
+}
+
 describe('ResetOffsetsDialog', () => {
-  const readOnly = { bootstrap: 'b1:9092', sasl: null, editable: false }
+  // Publishing alone grants nothing here: the reset button needs its own opt-in.
+  const readOnly = { bootstrap: 'b1:9092', sasl: null, actions: { reset_offsets: false, publish: true } }
   beforeEach(() => localStorage.clear())
-  const editable = { ...readOnly, editable: true }
+  const editable = { ...readOnly, actions: { reset_offsets: true, publish: false } }
   const preview = (blocked: string | null) => ({
     group_id: 'billing',
     rows: [
@@ -26,7 +35,7 @@ describe('ResetOffsetsDialog', () => {
   })
 
   it('previews as soon as it opens, and on a read-only cluster offers the command, no reset button and no reason for its absence', async () => {
-    vi.mocked(client.previewReset).mockResolvedValue(preview("cluster 'prod' is read-only: it has not opted into edits (editable: true)"))
+    vi.mocked(client.previewReset).mockResolvedValue(preview("cluster 'prod' is read-only: it has not opted into edits (actions: { reset_offsets: true, publish: true })"))
     renderWithQuery(<ResetOffsetsDialog cluster="prod" group="billing" topics={['orders']} connection={readOnly} onClose={() => {}} onDone={() => {}} />)
     const rows = await screen.findAllByTestId('reset-row')
     expect(rows).toHaveLength(2)
@@ -57,7 +66,13 @@ describe('ResetOffsetsDialog', () => {
     expect(screen.getByTestId('cli-command')).toHaveTextContent('--topic users --to-offset 42')
     await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Reset offsets' })).toBeEnabled())
     expect(screen.getByTestId('reset-actions')).toBeInTheDocument()
+    // One click arms and relabels, nothing is sent; the second, after the
+    // double-click guard, applies.
     await userEvent.click(screen.getByRole('button', { name: 'Reset offsets' }))
+    expect(screen.getByRole('button', { name: 'Confirm: reset 2 partitions' })).toBeInTheDocument()
+    expect(client.resetOffsets).not.toHaveBeenCalled()
+    await new Promise((r) => setTimeout(r, 650))
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm: reset 2 partitions' }))
     expect(client.resetOffsets).toHaveBeenCalledWith('prod', 'billing', [
       { topic: 'orders', partition: 0, offset: 0 },
       { topic: 'orders', partition: 1, offset: 0 },
@@ -82,6 +97,9 @@ describe('ResetOffsetsDialog', () => {
     await screen.findAllByTestId('reset-row')
     await userEvent.click(screen.getByLabelText('a given offset'))
     await userEvent.type(screen.getByLabelText('offset'), '5')
+    await vi.waitFor(() =>
+      expect(client.previewReset).toHaveBeenLastCalledWith('prod', 'billing', { to: 'offset', offset: 5, topic: null }, expect.anything()),
+    )
     const cell = await screen.findByLabelText('target of orders/1')
     expect(screen.getAllByTitle('editable per partition')).toHaveLength(2)
     await userEvent.clear(cell)
@@ -92,11 +110,47 @@ describe('ResetOffsetsDialog', () => {
     // Whole, never a scroll inside the scrolling command section.
     expect(screen.getByTestId('cli-csv')).not.toHaveClass('overflow-y-auto', 'max-h-32')
     await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Reset offsets' })).toBeEnabled())
-    await userEvent.click(screen.getByRole('button', { name: 'Reset offsets' }))
+    await confirm('Reset offsets')
     expect(client.resetOffsets).toHaveBeenCalledWith('prod', 'billing', [
       { topic: 'orders', partition: 0, offset: 0 },
       { topic: 'orders', partition: 1, offset: 7 },
     ])
+  })
+
+  it('a given offset previews at once from the committed positions, so targets can be edited without typing one', async () => {
+    vi.mocked(client.previewReset).mockResolvedValue({
+      ...preview(null),
+      rows: [
+        { topic: 'orders', partition: 0, committed: 35, target: 35 },
+        { topic: 'orders', partition: 1, committed: 10, target: 10 },
+      ],
+    })
+    renderWithQuery(<ResetOffsetsDialog cluster="prod" group="billing" topics={['orders']} connection={editable} onClose={() => {}} onDone={() => {}} />)
+    await screen.findAllByTestId('reset-row')
+    await userEvent.click(screen.getByLabelText('a given offset'))
+    await vi.waitFor(() =>
+      expect(client.previewReset).toHaveBeenLastCalledWith('prod', 'billing', { to: 'committed', topic: null }, expect.anything()),
+    )
+    expect(await screen.findByLabelText('target of orders/0')).toHaveValue('35')
+    expect(screen.getByLabelText('target of orders/1')).toHaveValue('10')
+    // nothing to apply and no command until an offset is typed or a target edited
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Reset offsets' })).toBeDisabled())
+    expect(screen.getByTestId('cli-command')).not.toHaveTextContent('kafka-consumer-groups')
+    await userEvent.clear(screen.getByLabelText('target of orders/1'))
+    await userEvent.type(screen.getByLabelText('target of orders/1'), '7')
+    expect(screen.getByRole('button', { name: 'Reset offsets' })).toBeEnabled()
+    expect(screen.getByTestId('cli-command')).toHaveTextContent('--from-file reset.csv')
+    expect(screen.getByTestId('cli-csv')).toHaveTextContent('orders,0,35 orders,1,7')
+  })
+
+  it('keeps the previous rows on screen while the next preview loads, marked as previewing', async () => {
+    vi.mocked(client.previewReset).mockResolvedValueOnce(preview(null)).mockReturnValueOnce(new Promise(() => {}))
+    renderWithQuery(<ResetOffsetsDialog cluster="prod" group="billing" topics={['orders']} connection={editable} onClose={() => {}} onDone={() => {}} />)
+    await screen.findAllByTestId('reset-row')
+    await userEvent.click(screen.getByLabelText('the latest offset'))
+    expect(screen.getAllByTestId('reset-row')).toHaveLength(2)
+    expect(screen.getByText('previewing…')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Reset offsets' })).toBeDisabled()
   })
 
   it('a target that is not a number blocks the reset, and leaving the offset option drops every edit with the inputs', async () => {
@@ -105,8 +159,8 @@ describe('ResetOffsetsDialog', () => {
     await screen.findAllByTestId('reset-row')
     await userEvent.click(screen.getByLabelText('a given offset'))
     await userEvent.type(screen.getByLabelText('offset'), '5')
-    const cell = await screen.findByLabelText('target of orders/1')
     await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Reset offsets' })).toBeEnabled())
+    const cell = screen.getByLabelText('target of orders/1')
     await userEvent.clear(cell)
     await userEvent.type(cell, 'x')
     expect(screen.getByRole('button', { name: 'Reset offsets' })).toBeDisabled()
@@ -186,7 +240,7 @@ describe('ResetOffsetsDialog', () => {
     renderWithQuery(<ResetOffsetsDialog cluster="prod" group="billing" topics={['orders']} connection={editable} onClose={() => {}} onDone={() => {}} />)
     await screen.findAllByTestId('reset-row')
     await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Reset offsets' })).toBeEnabled())
-    await userEvent.click(screen.getByRole('button', { name: 'Reset offsets' }))
+    await confirm('Reset offsets')
     expect(await screen.findByText(/1 live member/)).toBeInTheDocument()
   })
 })

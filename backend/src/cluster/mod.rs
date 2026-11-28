@@ -494,7 +494,7 @@ mod tests {
             bootstrap: "b:9092".into(),
             sasl: None,
             schema_registry: None,
-            editable: false,
+            actions: Default::default(),
             broker_call_stats_ms: 0,
         }
     }
@@ -505,7 +505,7 @@ mod tests {
             bootstrap: bootstrap.into(),
             sasl: None,
             schema_registry: None,
-            editable: false,
+            actions: Default::default(),
             broker_call_stats_ms: 0,
         }
     }

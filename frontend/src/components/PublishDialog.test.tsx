@@ -11,6 +11,14 @@ vi.mock('../api/client', async (importOriginal) => ({
   publishMessages: vi.fn(),
 }))
 
+
+// Two deliberate clicks, with the double-click guard waited out between them.
+const confirm = async (name: string) => {
+  await userEvent.click(screen.getByRole('button', { name }))
+  await new Promise((r) => setTimeout(r, 650))
+  await userEvent.click(screen.getByRole('button', { name: /^Confirm: / }))
+}
+
 describe('PublishDialog', () => {
   const open = (editable: boolean, blocked: string | null, schema = { key: null, value: null } as { key: string | null; value: string | null }) => {
     vi.mocked(client.publishCheck).mockResolvedValue({ editable, schema, blocked, as_of: Date.now() })
@@ -47,7 +55,7 @@ describe('PublishDialog', () => {
     await userEvent.type(screen.getByLabelText('headers'), 'source=arne')
     await userEvent.type(screen.getByLabelText('partition'), '2')
     await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled())
-    await userEvent.click(screen.getByRole('button', { name: 'Publish' }))
+    await confirm('Publish')
     expect(client.publishMessages).toHaveBeenCalledWith('prod', 'orders', [
       { key: 'k1', value: '{"a":1}', headers: [{ key: 'source', value: 'arne' }], partition: 2 },
     ])
@@ -65,7 +73,7 @@ describe('PublishDialog', () => {
     await userEvent.clear(list)
     await userEvent.paste('[{"key":"a","value":{"n":1}},{"value":"plain"},{"value":null}]')
     await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled())
-    await userEvent.click(screen.getByRole('button', { name: 'Publish' }))
+    await confirm('Publish')
     expect(client.publishMessages).toHaveBeenCalledWith('prod', 'orders', [
       { key: 'a', value: '{"n":1}', headers: [], partition: null },
       { key: null, value: 'plain', headers: [], partition: null },

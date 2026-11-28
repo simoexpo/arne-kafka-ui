@@ -39,11 +39,21 @@ pub struct ClusterConfig {
     pub sasl: Option<SaslConfig>,
     #[serde(default)]
     pub schema_registry: Option<SchemaRegistryConfig>,
-    /// Whether Arne may change this cluster (reset group offsets, publish).
-    /// Off unless the cluster opts in: a viewer that can write is a different
-    /// tool, and PROD must never become one by accident.
+    /// What Arne may change on this cluster, each action its own opt-in.
+    /// All off unless the cluster says otherwise: a viewer that can write is
+    /// a different tool, and PROD must never become one by accident.
     #[serde(default)]
-    pub editable: bool,
+    pub actions: ActionsConfig,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq)]
+pub struct ActionsConfig {
+    /// Reset a consumer group's committed offsets.
+    #[serde(default)]
+    pub reset_offsets: bool,
+    /// Publish messages on a topic.
+    #[serde(default)]
+    pub publish: bool,
 }
 
 #[derive(Deserialize, Clone, PartialEq)]
@@ -325,7 +335,7 @@ clusters:
     schema_registry: { url: http://sr:8081 }
   - name: local
     bootstrap: localhost:9092
-    editable: true
+    actions: { reset_offsets: true }
 server: { port: 9000 }
 limits: { sampler_interval_secs: 5 }
 "#;
@@ -370,10 +380,12 @@ limits: { sampler_interval_secs: 5 }
     }
 
     #[test]
-    fn a_cluster_is_read_only_unless_it_opts_into_edits() {
+    fn each_action_is_its_own_opt_in_and_both_are_off_by_default() {
         let cfg = parse(GOOD).unwrap();
-        assert!(!cfg.clusters[0].editable, "prod never opted in");
-        assert!(cfg.clusters[1].editable, "local opted in");
+        assert_eq!(cfg.clusters[0].actions, ActionsConfig::default(), "prod never opted in");
+        assert!(!cfg.clusters[0].actions.reset_offsets && !cfg.clusters[0].actions.publish);
+        assert!(cfg.clusters[1].actions.reset_offsets, "local opted into resets");
+        assert!(!cfg.clusters[1].actions.publish, "but not into publishing");
     }
 
     #[test]

@@ -12,11 +12,16 @@ export interface ClusterHealth {
   error: string | null
   // When this reading was sampled — the backend may serve it from cache.
   as_of?: number
-  // How Arne reaches the cluster, and whether it may change it (a cluster
-  // opts in with `editable: true`; otherwise pages hand out the CLI command).
+  // How Arne reaches the cluster, and what it may change on it: each action
+  // is its own opt-in in the cluster's config.
   bootstrap: string
   sasl: SaslInfo | null
-  editable: boolean
+  actions: ClusterActions
+}
+
+export interface ClusterActions {
+  reset_offsets: boolean
+  publish: boolean
 }
 
 export interface ResetRow {

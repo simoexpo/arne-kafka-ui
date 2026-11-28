@@ -1,4 +1,4 @@
-//! Publishing messages on an editable cluster. The producer lives for ONE
+//! Publishing messages on a cluster that opted into it. The producer lives for ONE
 //! request: librdkafka producers refresh metadata on their own timer, and a
 //! resident one would make an idle cluster cost calls. A cluster nobody
 //! publishes on costs nothing.
@@ -84,11 +84,11 @@ pub async fn topic_schemas(handle: &ClusterHandle, topic: &str) -> Result<TopicS
 }
 
 /// Why publishing on this topic cannot happen, or `None` when it can. The
-/// registry is only asked on an editable cluster: a read-only one is blocked
-/// before any lookup.
+/// registry is only asked on a cluster that allows publishing: any other is
+/// blocked before any lookup.
 async fn blocker(handle: &ClusterHandle, topic: &str, schema: &TopicSchemas) -> Option<ApiError> {
-    if !handle.config.editable {
-        return Some(ApiError::edits_disabled(&handle.name));
+    if !handle.config.actions.publish {
+        return Some(ApiError::action_disabled(&handle.name, "publishing", "publish"));
     }
     schema
         .value
@@ -99,7 +99,7 @@ async fn blocker(handle: &ClusterHandle, topic: &str, schema: &TopicSchemas) -> 
 
 pub async fn publish_check(handle: Arc<ClusterHandle>, topic: String) -> Result<PublishCheck, ApiError> {
     super::admin::topic_detail(handle.clone(), topic.clone()).await?;
-    let schema = if handle.config.editable {
+    let schema = if handle.config.actions.publish {
         topic_schemas(&handle, &topic).await?
     } else {
         TopicSchemas {
@@ -109,7 +109,7 @@ pub async fn publish_check(handle: Arc<ClusterHandle>, topic: String) -> Result<
     };
     let blocked = blocker(&handle, &topic, &schema).await.map(|e| e.message);
     Ok(PublishCheck {
-        editable: handle.config.editable,
+        editable: handle.config.actions.publish,
         schema,
         blocked,
         as_of: now_ms(),
@@ -124,8 +124,8 @@ pub async fn publish(
     if messages.is_empty() {
         return Err(ApiError::bad_request("nothing to publish: no messages given"));
     }
-    if !handle.config.editable {
-        return Err(ApiError::edits_disabled(&handle.name));
+    if !handle.config.actions.publish {
+        return Err(ApiError::action_disabled(&handle.name, "publishing", "publish"));
     }
     super::admin::topic_detail(handle.clone(), topic.clone()).await?;
     let schema = topic_schemas(&handle, &topic).await?;

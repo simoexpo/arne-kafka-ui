@@ -5,8 +5,8 @@ import { renderWithQuery, renderWithRouter } from '../test/utils'
 import { Sidebar, ThemeToggle, sectionFromPathname } from './AppShell'
 
 const clusters = [
-  { name: 'prod', status: 'healthy', broker_count: 3, error: null, bootstrap: 'b:9092', sasl: null, editable: false } as const,
-  { name: 'dead', status: 'unreachable', broker_count: null, error: 'boom', bootstrap: 'b:9092', sasl: null, editable: false } as const,
+  { name: 'prod', status: 'healthy', broker_count: 3, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false } } as const,
+  { name: 'dead', status: 'unreachable', broker_count: null, error: 'boom', bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false } } as const,
 ]
 
 describe('Sidebar', () => {
@@ -29,8 +29,8 @@ describe('Sidebar', () => {
 
   it('a health dot explains a missed probe or an outage in its tooltip, so a flash can be read', async () => {
     const clusters = [
-      { name: 'prod', status: 'healthy', broker_count: 3, error: 'last probe missed: describe cluster timed out', bootstrap: 'b:9092', sasl: null, editable: false, as_of: Date.UTC(2026, 10, 4, 14, 20, 3) } as const,
-      { name: 'dead', status: 'unreachable', broker_count: null, error: 'describe cluster timed out', bootstrap: 'b:9092', sasl: null, editable: false, as_of: Date.UTC(2026, 10, 4, 14, 20, 3) } as const,
+      { name: 'prod', status: 'healthy', broker_count: 3, error: 'last probe missed: describe cluster timed out', bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false }, as_of: Date.UTC(2026, 10, 4, 14, 20, 3) } as const,
+      { name: 'dead', status: 'unreachable', broker_count: null, error: 'describe cluster timed out', bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false }, as_of: Date.UTC(2026, 10, 4, 14, 20, 3) } as const,
     ]
     await renderWithRouter(<Sidebar cluster="prod" clusters={clusters} active="topics" />, { initialPath: '/c/prod/topics' })
     const dots = screen.getAllByTestId('health-dot')
@@ -42,8 +42,8 @@ describe('Sidebar', () => {
 
   it('a health dot states when its reading was sampled — the backend may serve it from cache', async () => {
     const sampled = [
-      { name: 'prod', status: 'healthy', broker_count: 3, error: null, bootstrap: 'b:9092', sasl: null, editable: false, as_of: Date.UTC(2026, 7, 25, 10, 30, 5) } as const,
-      { name: 'other', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, editable: false, as_of: Date.UTC(2026, 7, 25, 10, 30, 7) } as const,
+      { name: 'prod', status: 'healthy', broker_count: 3, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false }, as_of: Date.UTC(2026, 7, 25, 10, 30, 5) } as const,
+      { name: 'other', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false }, as_of: Date.UTC(2026, 7, 25, 10, 30, 7) } as const,
     ]
     await renderWithRouter(<Sidebar cluster="prod" clusters={sampled} active="topics" />, {
       initialPath: '/c/prod/topics',
@@ -56,10 +56,10 @@ describe('Sidebar', () => {
 
   it('lists the other clusters alphabetically, whatever order the config declared', async () => {
     const unordered = [
-      { name: 'zeta', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, editable: false } as const,
-      { name: 'prod', status: 'healthy', broker_count: 3, error: null, bootstrap: 'b:9092', sasl: null, editable: false } as const,
-      { name: 'alpha', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, editable: false } as const,
-      { name: 'Mid', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, editable: false } as const,
+      { name: 'zeta', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false } } as const,
+      { name: 'prod', status: 'healthy', broker_count: 3, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false } } as const,
+      { name: 'alpha', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false } } as const,
+      { name: 'Mid', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: false, publish: false } } as const,
     ]
     await renderWithRouter(<Sidebar cluster="prod" clusters={unordered} active="topics" />, {
       initialPath: '/c/prod/topics',

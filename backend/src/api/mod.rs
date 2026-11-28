@@ -120,7 +120,7 @@ mod tests {
             bootstrap: "localhost:1".into(),
             sasl: None,
             schema_registry: None,
-            editable: false,
+            actions: Default::default(),
             broker_call_stats_ms: 0,
         };
         AppState {

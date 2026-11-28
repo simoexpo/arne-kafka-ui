@@ -79,9 +79,10 @@ SASL, TLS and Schema Registry are configured in the same file — see
 [`config.example.yaml`](config.example.yaml). Passwords can be given as
 `${ENV_VAR}` and are redacted from every log line and error message.
 
-Arne is a viewer unless a cluster opts in with `editable: true`; only then can
-it reset consumer group offsets and publish messages on that cluster. Without
-it, those pages hand you the matching kafka-cli command instead.
+Arne is a viewer unless a cluster opts into an action: `actions.reset_offsets:
+true` lets it reset consumer group offsets, `actions.publish: true` lets it
+publish messages. Without the first, the group page hands you the matching
+kafka-cli command instead; without the second, there is no publish button.
 
 ## What it does
 
@@ -92,7 +93,7 @@ it, those pages hand you the matching kafka-cli command instead.
 | **Messages** | Browse, filter and live-tail. Jump to an offset, a timestamp, the beginning or now |
 | **Filtering** | `key=`, `value:`, JSON paths (`value.customer.id=42`), negation, numeric comparison, with autocomplete |
 | **Decoding** | JSON, Avro, Protobuf and Schema Registry-framed payloads — failures shown, never skipped |
-| **Actions** | On a cluster with `editable: true`: reset a group's offsets (earliest, latest, an offset, an instant) after a per-partition preview, and publish messages — single or a list. Elsewhere, the matching kafka-cli command |
+| **Actions** | Each behind its own per-cluster opt-in: reset a group's offsets (earliest, latest, an offset, an instant) after a per-partition preview, and publish messages — single or a list. Elsewhere, the matching kafka-cli command |
 | **Consumers** | Groups, state, protocol, members and lag; per-partition ownership, idle members, unassigned partitions |
 | **Schemas** | Subjects, versions, compatibility level and a compatibility checker |
 | **Multi-cluster** | As many as you like in one config; one broken cluster never blanks the page |

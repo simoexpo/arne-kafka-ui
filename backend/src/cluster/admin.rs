@@ -1446,6 +1446,9 @@ fn overview_blocking(handle: &ClusterHandle) -> Result<Overview, ApiError> {
 /// Where a reset moves a group's committed offsets to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ResetTarget {
+    /// Where the group is now: no move, the starting point for a reset
+    /// whose targets the user then edits partition by partition.
+    Committed,
     Earliest,
     Latest,
     /// The same offset on every partition, clamped into each partition's
@@ -1467,7 +1470,7 @@ pub struct ResetRow {
 /// What a reset WOULD do, partition by partition, and why it cannot be done
 /// right now (`blocked`) — the cluster never opted in, or the group still has
 /// members. Costs one ListConsumerGroupOffsets, one or two ListOffsets, and
-/// one DescribeConsumerGroups when the cluster is editable.
+/// one DescribeConsumerGroups when the cluster allows resets.
 #[derive(Debug, Serialize)]
 pub struct ResetPreview {
     pub group_id: String,
@@ -1500,7 +1503,10 @@ pub async fn reset_preview(
         }
         partitions.sort();
         let wanted: Vec<(String, i32)> = partitions.iter().map(|(t, p, _)| (t.clone(), *p)).collect();
-        let targets = reset_targets(&handle, &wanted, target)?;
+        let targets = match target {
+            ResetTarget::Committed => partitions.iter().map(|(t, p, o)| ((t.clone(), *p), *o)).collect(),
+            moved => reset_targets(&handle, &wanted, moved)?,
+        };
         let rows = partitions
             .into_iter()
             .map(|(topic, partition, committed)| {
@@ -1550,6 +1556,7 @@ fn reset_targets(
     target: ResetTarget,
 ) -> Result<OffsetsByPartition, ApiError> {
     Ok(match target {
+        ResetTarget::Committed => HashMap::new(),
         ResetTarget::Earliest => offsets_for(handle, wanted, ffi::OffsetSpec::Earliest)?,
         ResetTarget::Latest => offsets_for(handle, wanted, ffi::OffsetSpec::Latest)?,
         ResetTarget::Offset(offset) => {
@@ -1576,8 +1583,8 @@ fn reset_targets(
 /// described FRESH, never from cache: a member that joined a second ago is
 /// exactly what this must catch.
 fn reset_blocker(handle: &ClusterHandle, group: &str) -> Result<Option<ApiError>, ApiError> {
-    if !handle.config.editable {
-        return Ok(Some(ApiError::edits_disabled(&handle.name)));
+    if !handle.config.actions.reset_offsets {
+        return Ok(Some(ApiError::action_disabled(&handle.name, "resetting offsets", "reset_offsets")));
     }
     let members = ffi::describe_consumer_group_blocking(handle, group, ADMIN_TIMEOUT)?
         .map_or(0, |d| d.members.len());
@@ -1661,7 +1668,7 @@ mod tests {
                 tls: true,
             }),
             schema_registry: None,
-            editable: false,
+            actions: Default::default(),
             broker_call_stats_ms: 0,
         }
     }

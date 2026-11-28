@@ -1721,7 +1721,7 @@ async fn overview_names_the_configured_bootstrap_servers() {
 async fn clusters_endpoint_states_whether_each_cluster_accepts_edits_and_how_to_reach_it() {
     let bootstrap = start_kafka().await;
     let mut editable = cluster_cfg("lab", "localhost:1");
-    editable.editable = true;
+    editable.actions.reset_offsets = true;
     let mut secured = cluster_cfg("vault", "localhost:1");
     secured.sasl = Some(arne::config::SaslConfig {
         mechanism: arne::config::SaslMechanism::ScramSha512,
@@ -1733,10 +1733,15 @@ async fn clusters_endpoint_states_whether_each_cluster_accepts_edits_and_how_to_
     let (status, body) = get_json(app(state), "/api/clusters").await;
     assert_eq!(status, 200);
     let clusters = body["clusters"].as_array().unwrap();
-    assert_eq!(clusters[0]["editable"], false, "read-only by default: {}", clusters[0]);
+    assert_eq!(
+        clusters[0]["actions"],
+        json!({ "reset_offsets": false, "publish": false }),
+        "read-only by default: {}",
+        clusters[0]
+    );
     assert_eq!(clusters[0]["bootstrap"], bootstrap);
     assert_eq!(clusters[0]["sasl"], json!(null));
-    assert_eq!(clusters[1]["editable"], true, "opted in: {}", clusters[1]);
+    assert_eq!(clusters[1]["actions"], json!({ "reset_offsets": true, "publish": false }), "opted in: {}", clusters[1]);
     // Enough to write a client.properties by hand; the credentials stay
     // placeholders for the user to fill in, so neither half is reported.
     assert_eq!(clusters[2]["sasl"], json!({ "mechanism": "SCRAM-SHA-512", "tls": true }));
@@ -1764,6 +1769,52 @@ async fn topics_inventory_hides_kafka_streams_bookkeeping_behind_its_application
     assert!(internal("gone-KSTREAM-REDUCE-STATE-STORE-0000000003-changelog"));
     assert!(!internal("nobody-store-changelog"));
     assert!(!internal("ks-input"));
+}
+
+/// Opting into one action grants nothing on the other.
+#[tokio::test]
+async fn each_action_is_its_own_opt_in() {
+    let bootstrap = start_kafka().await;
+    committed_group(&bootstrap, "split-topic", "split-group").await;
+
+    let resets_only = state_allowing(&bootstrap, true, false);
+    let (status, check) =
+        get_json(app(resets_only.clone()), "/api/clusters/test/topics/split-topic/publish-check").await;
+    assert_eq!(status, 200, "{check}");
+    assert!(check["blocked"].as_str().unwrap().contains("actions.publish"), "{check}");
+    let (status, body) = post_json(
+        app(resets_only.clone()),
+        "/api/clusters/test/topics/split-topic/publish",
+        json!({ "messages": [{ "key": null, "value": "x", "headers": [], "partition": null }] }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = post_json(
+        app(resets_only),
+        "/api/clusters/test/groups/split-group/reset-preview",
+        json!({ "to": "earliest" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["blocked"].is_null(), "resets are allowed here: {body}");
+
+    let publish_only = state_allowing(&bootstrap, false, true);
+    let (status, body) = post_json(
+        app(publish_only.clone()),
+        "/api/clusters/test/groups/split-group/reset-preview",
+        json!({ "to": "earliest" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["blocked"].as_str().unwrap().contains("actions.reset_offsets"), "{body}");
+    let (status, body) = post_json(
+        app(publish_only),
+        "/api/clusters/test/groups/split-group/reset",
+        json!({ "offsets": [{ "topic": "split-topic", "partition": 0, "offset": 0 }] }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], "edits_disabled");
 }
 
 /// Three messages per partition at timestamps 1s, 2s, 3s, all consumed and
@@ -1804,7 +1855,7 @@ async fn reset_preview_shows_each_partition_moving_from_committed_to_the_target(
     let body = preview(json!({ "to": "earliest" })).await;
     assert_eq!(targets(&body), [0, 0]);
     assert!(
-        body["blocked"].as_str().unwrap().contains("editable"),
+        body["blocked"].as_str().unwrap().contains("actions.reset_offsets"),
         "a cluster that did not opt in says so: {body}"
     );
     assert_eq!(targets(&preview(json!({ "to": "latest" })).await), [3, 3]);
@@ -1820,6 +1871,11 @@ async fn reset_preview_shows_each_partition_moving_from_committed_to_the_target(
         [3, 3],
         "a timestamp after the last message resets to the end"
     );
+    // "committed" is where the group is now: the starting point for editing
+    // targets by hand, distinct from "latest" once the topic moved on.
+    produce_at(&bootstrap, "reset-preview-topic", 0, "k", "v", 9_000).await;
+    assert_eq!(targets(&preview(json!({ "to": "latest" })).await), [4, 3]);
+    assert_eq!(targets(&preview(json!({ "to": "committed" })).await), [3, 3]);
 }
 
 #[tokio::test]
@@ -1950,7 +2006,7 @@ async fn publish_is_refused_on_a_cluster_that_did_not_opt_in() {
     let (status, check) =
         get_json(app(state.clone()), "/api/clusters/test/topics/publish-ro-topic/publish-check").await;
     assert_eq!(status, 200, "{check}");
-    assert!(check["blocked"].as_str().unwrap().contains("editable"), "{check}");
+    assert!(check["blocked"].as_str().unwrap().contains("actions.publish"), "{check}");
     let (status, body) = post_json(
         app(state),
         "/api/clusters/test/topics/publish-ro-topic/publish",

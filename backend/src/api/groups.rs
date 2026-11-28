@@ -58,6 +58,7 @@ pub struct ResetPreviewBody {
 impl ResetPreviewBody {
     fn target(&self) -> Result<admin::ResetTarget, ApiError> {
         Ok(match self.to.as_str() {
+            "committed" => admin::ResetTarget::Committed,
             "earliest" => admin::ResetTarget::Earliest,
             "latest" => admin::ResetTarget::Latest,
             "offset" => admin::ResetTarget::Offset(
@@ -70,7 +71,7 @@ impl ResetPreviewBody {
             ),
             other => {
                 return Err(ApiError::bad_request(format!(
-                    "unknown reset target '{other}': earliest, latest, offset or timestamp"
+                    "unknown reset target '{other}': committed, earliest, latest, offset or timestamp"
                 )));
             }
         })

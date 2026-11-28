@@ -194,7 +194,7 @@ pub fn cluster_cfg(name: &str, bootstrap: &str) -> ClusterConfig {
         bootstrap: bootstrap.into(),
         sasl: None,
         schema_registry: None,
-        editable: false,
+        actions: Default::default(),
         broker_call_stats_ms: 0,
     }
 }
@@ -275,14 +275,24 @@ pub fn state_for(bootstrap: &str, extra: Vec<ClusterConfig>) -> AppState {
     state_with_limits(bootstrap, extra, Limits::default())
 }
 
-/// The test cluster with `editable: true` — the one way Arne may change it.
+/// The test cluster opted into both actions — the one way Arne may change it.
 pub fn state_editable(bootstrap: &str) -> AppState {
     state_editable_with_registry(bootstrap, None)
 }
 
+/// A cluster that opted into exactly the given actions.
+pub fn state_allowing(bootstrap: &str, reset_offsets: bool, publish: bool) -> AppState {
+    let mut cfg = cluster_cfg("test", bootstrap);
+    cfg.actions = arne::config::ActionsConfig { reset_offsets, publish };
+    AppState {
+        registry: Arc::new(ClusterRegistry::from_config(vec![cfg]).unwrap()),
+        limits: Arc::new(Limits::default()),
+    }
+}
+
 pub fn state_editable_with_registry(bootstrap: &str, registry_url: Option<&str>) -> AppState {
     let mut cfg = cluster_cfg("test", bootstrap);
-    cfg.editable = true;
+    cfg.actions = arne::config::ActionsConfig { reset_offsets: true, publish: true };
     cfg.schema_registry = registry_url.map(|url| arne::config::SchemaRegistryConfig { url: url.into() });
     AppState {
         registry: Arc::new(ClusterRegistry::from_config(vec![cfg]).unwrap()),

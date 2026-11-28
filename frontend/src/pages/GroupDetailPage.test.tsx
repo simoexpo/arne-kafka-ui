@@ -10,7 +10,7 @@ vi.mock('../api/client', async (importOriginal) => ({
   ...(await importOriginal<typeof client>()),
   getGroupDetail: vi.fn(),
   getClusters: vi.fn().mockResolvedValue({
-    clusters: [{ name: 'prod', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, editable: true }],
+    clusters: [{ name: 'prod', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: true, publish: true } }],
     version: null,
   }),
   previewReset: vi.fn(),

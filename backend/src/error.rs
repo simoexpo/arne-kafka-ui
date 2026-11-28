@@ -135,14 +135,14 @@ impl ApiError {
             retriable: false,
         }
     }
-    /// The cluster never opted into edits (`editable: true` in its config),
-    /// so Arne will not change it — whatever the key could do.
-    pub fn edits_disabled(cluster: &str) -> Self {
+    /// The cluster never opted into this action (`actions.<key>: true` in
+    /// its config), so Arne will not do it — whatever the key could do.
+    pub fn action_disabled(cluster: &str, action: &str, key: &str) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
             code: "edits_disabled",
             message: format!(
-                "cluster '{cluster}' is read-only: it has not opted into edits (editable: true)"
+                "cluster '{cluster}' does not allow {action}: it has not opted in (actions.{key}: true)"
             ),
             cluster: Some(cluster.into()),
             retriable: false,

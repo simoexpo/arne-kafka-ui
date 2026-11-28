@@ -4,6 +4,7 @@ import { publishCheck, publishMessages } from '../api/client'
 import type { Published } from '../api/types'
 import type { NewMessage } from '../api/types'
 import { DialogTitle } from './DialogTitle'
+import { ConfirmButton } from './ConfirmButton'
 
 type Mode = 'single' | 'list'
 
@@ -91,14 +92,12 @@ export function PublishDialog({ cluster, topic, onClose }: {
           )}
           {parsed.error && <p className="text-red-600 dark:text-red-400">{parsed.error}</p>}
           <div className="flex items-center gap-2">
-            <button
-              type="button"
+            <ConfirmButton
+              label="Publish"
+              confirmLabel={`Confirm: publish ${parsed.messages.length} message${parsed.messages.length === 1 ? '' : 's'}`}
               disabled={!canPublish}
-              onClick={() => send.mutate(parsed.messages)}
-              className="rounded bg-amber-600 px-3 py-1 text-white hover:bg-amber-700 disabled:opacity-50"
-            >
-              Publish
-            </button>
+              onConfirm={() => send.mutate(parsed.messages)}
+            />
           </div>
           {send.error && <p className="text-red-600 dark:text-red-400">{send.error.message}</p>}
           {send.data && (

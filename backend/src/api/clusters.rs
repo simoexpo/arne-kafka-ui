@@ -23,7 +23,7 @@ pub async fn list(State(state): State<AppState>) -> Json<Value> {
                 // client.properties to run it with. Never the credentials.
                 "bootstrap": h.config.bootstrap,
                 "sasl": h.config.sasl.as_ref().map(|s| json!({ "mechanism": s.mechanism.name(), "tls": s.tls })),
-                "editable": h.config.editable,
+                "actions": { "reset_offsets": h.config.actions.reset_offsets, "publish": h.config.actions.publish },
                 // The reading may be served from cache (stale-while-
                 // revalidate) — it states its own sample time.
                 "as_of": as_of,
