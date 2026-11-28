@@ -26,6 +26,13 @@ describe('PaletteView', () => {
     expect(screen.queryByText('billing')).not.toBeInTheDocument()
   })
 
+  it('a space in the query means "and", like the list filters', async () => {
+    render(<PaletteView items={items} onNavigate={vi.fn()} onClose={vi.fn()} />)
+    await userEvent.type(screen.getByRole('combobox'), 'ments pay')
+    expect(screen.getByText('payments')).toBeInTheDocument()
+    expect(screen.queryByText('orders')).not.toBeInTheDocument()
+  })
+
   it('Enter navigates to the first match and closes', async () => {
     const onNavigate = vi.fn()
     const onClose = vi.fn()

@@ -9,6 +9,7 @@ import { Panel } from '../components/Panel'
 import { StalenessChip } from '../components/StalenessChip'
 import { statedLag } from '../lib/lag'
 import { useListWindow } from '../lib/listWindow'
+import { matchesEveryTerm } from '../lib/nameMatch'
 
 /// FE windowing over the single groups response: rendering is free, so the
 /// window grows as the reader scrolls and never unmounts under them.
@@ -27,8 +28,7 @@ export function GroupsView({ cluster }: { cluster: string }) {
   // Narrows the fetched snapshot in place: no request per keystroke, and the
   // count below reports what the filter actually left.
   const matching = useMemo(() => {
-    const q = filter.trim().toLowerCase()
-    return (groups.data?.groups ?? []).filter((g) => q === '' || g.group_id.toLowerCase().includes(q))
+    return (groups.data?.groups ?? []).filter((g) => matchesEveryTerm(g.group_id, filter))
   }, [groups.data, filter])
   const window = useListWindow(matching.length, RENDER_STEP, LAG_CHUNK)
   const visible = matching.slice(0, window.count)

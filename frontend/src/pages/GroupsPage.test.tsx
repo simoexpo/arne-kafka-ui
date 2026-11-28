@@ -66,6 +66,21 @@ describe('GroupsView', () => {
     expect(screen.getByText('billing')).toBeInTheDocument()
   })
 
+  it('a space in the filter means "and": every term must appear, in any order', async () => {
+    vi.mocked(client.getGroups).mockResolvedValue({
+      groups: [
+        { group_id: 'DEV_ACME_Shop_BaseEntitiesConsumer', state: 'Stable', protocol_type: 'consumer', member_count: 1, group_type: 'Classic' },
+        { group_id: 'DEV_ACME_Shop_OrdersConsumer', state: 'Stable', protocol_type: 'consumer', member_count: 1, group_type: 'Classic' },
+      ],
+      as_of: Date.now(),
+    })
+    await renderWithRouter(<GroupsView cluster="prod" />)
+    await screen.findByText('DEV_ACME_Shop_OrdersConsumer')
+    await userEvent.type(screen.getByPlaceholderText('filter consumers…'), 'entities shop')
+    expect(screen.getByText('DEV_ACME_Shop_BaseEntitiesConsumer')).toBeInTheDocument()
+    expect(screen.queryByText('DEV_ACME_Shop_OrdersConsumer')).not.toBeInTheDocument()
+  })
+
   it('the panel title counts what the filter left visible', async () => {
     vi.mocked(client.getGroups).mockResolvedValue({
       groups: [

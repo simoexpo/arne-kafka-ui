@@ -111,6 +111,23 @@ describe('TopicsView', () => {
     expect(screen.getByText('__consumer_offsets')).toBeInTheDocument()
   })
 
+  it('a space in the filter means "and": every term must appear, in any order', async () => {
+    vi.mocked(client.getTopics).mockResolvedValue({
+      topics: [
+        { name: 'public.event.v1', partitions: 3, replication_factor: 2, isr: 2, internal: false },
+        { name: 'event.private', partitions: 1, replication_factor: 2, isr: 2, internal: false },
+        { name: 'public.audit', partitions: 1, replication_factor: 2, isr: 2, internal: false },
+      ],
+      as_of: Date.now(),
+    })
+    await renderWithRouter(<TopicsView cluster="prod" />)
+    await screen.findByText('public.audit')
+    await userEvent.type(screen.getByPlaceholderText('filter topics…'), 'event public')
+    expect(screen.getByText('public.event.v1')).toBeInTheDocument()
+    expect(screen.queryByText('event.private')).not.toBeInTheDocument()
+    expect(screen.queryByText('public.audit')).not.toBeInTheDocument()
+  })
+
   it('show-internal switch label is content-sized, not stretched to fill the row', async () => {
     vi.mocked(client.getTopics).mockResolvedValue(topics)
     await renderWithRouter(<TopicsView cluster="prod" />)

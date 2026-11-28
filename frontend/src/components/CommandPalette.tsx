@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { getClusters, getGroups, getTopics } from '../api/client'
+import { matchesEveryTerm } from '../lib/nameMatch'
 
 export interface PaletteItem {
   label: string
@@ -15,11 +16,10 @@ export function PaletteView({ items, onNavigate, onClose }: {
   onClose: () => void
 }) {
   const [query, setQuery] = useState('')
-  const matches = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    if (q === '') return items.slice(0, 12)
-    return items.filter((i) => i.label.toLowerCase().includes(q)).slice(0, 12)
-  }, [items, query])
+  const matches = useMemo(
+    () => items.filter((i) => matchesEveryTerm(i.label, query)).slice(0, 12),
+    [items, query],
+  )
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 pt-24" onClick={onClose}>

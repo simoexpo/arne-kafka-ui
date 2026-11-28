@@ -8,6 +8,7 @@ import { FilterInput } from '../components/FilterInput'
 import { Panel } from '../components/Panel'
 import { StalenessChip } from '../components/StalenessChip'
 import { Switch } from '../components/Switch'
+import { matchesEveryTerm } from '../lib/nameMatch'
 
 /// FE windowing over the single topics response: no broker or API cost, only
 /// how many rows are mounted at once.
@@ -22,10 +23,9 @@ export function TopicsView({ cluster }: { cluster: string }) {
     refetchInterval: 30_000,
   })
   const matching = useMemo(() => {
-    const q = filter.trim().toLowerCase()
     return (topics.data?.topics ?? [])
       .filter((t) => showInternal || !t.internal)
-      .filter((t) => q === '' || t.name.toLowerCase().includes(q))
+      .filter((t) => matchesEveryTerm(t.name, filter))
   }, [topics.data, filter, showInternal])
   const window = useListWindow(matching.length, RENDER_STEP, RENDER_STEP)
   const visible = matching.slice(0, window.count)
