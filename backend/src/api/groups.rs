@@ -43,3 +43,86 @@ pub async fn detail(
     let handle = state.registry.get(&cluster)?;
     Ok(Json(admin::group_detail(handle, group).await?))
 }
+
+#[derive(serde::Deserialize)]
+pub struct ResetPreviewBody {
+    pub to: String,
+    #[serde(default)]
+    pub offset: Option<i64>,
+    #[serde(default)]
+    pub timestamp_ms: Option<i64>,
+    #[serde(default)]
+    pub topic: Option<String>,
+}
+
+impl ResetPreviewBody {
+    fn target(&self) -> Result<admin::ResetTarget, ApiError> {
+        Ok(match self.to.as_str() {
+            "earliest" => admin::ResetTarget::Earliest,
+            "latest" => admin::ResetTarget::Latest,
+            "offset" => admin::ResetTarget::Offset(
+                self.offset
+                    .ok_or_else(|| ApiError::bad_request("to=offset needs an offset"))?,
+            ),
+            "timestamp" => admin::ResetTarget::Timestamp(
+                self.timestamp_ms
+                    .ok_or_else(|| ApiError::bad_request("to=timestamp needs a timestamp_ms"))?,
+            ),
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "unknown reset target '{other}': earliest, latest, offset or timestamp"
+                )));
+            }
+        })
+    }
+}
+
+pub async fn reset_preview(
+    State(state): State<AppState>,
+    Path((cluster, group)): Path<(String, String)>,
+    Json(body): Json<ResetPreviewBody>,
+) -> Result<Json<admin::ResetPreview>, ApiError> {
+    let handle = state.registry.get(&cluster)?;
+    let target = body.target()?;
+    Ok(Json(
+        admin::reset_preview(handle, group, target, body.topic).await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+pub struct ResetBody {
+    pub offsets: Vec<ResetOffset>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct ResetOffset {
+    pub topic: String,
+    pub partition: i32,
+    pub offset: i64,
+}
+
+pub async fn reset(
+    State(state): State<AppState>,
+    Path((cluster, group)): Path<(String, String)>,
+    Json(body): Json<ResetBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let handle = state.registry.get(&cluster)?;
+    let offsets = body
+        .offsets
+        .into_iter()
+        .map(|o| (o.topic, o.partition, o.offset))
+        .collect();
+    let applied: Vec<ResetOffset> = admin::reset_offsets(handle, group, offsets)
+        .await?
+        .into_iter()
+        .map(|(topic, partition, offset)| ResetOffset {
+            topic,
+            partition,
+            offset,
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "applied": applied,
+        "as_of": crate::util::now_ms(),
+    })))
+}

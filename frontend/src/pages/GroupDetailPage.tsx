@@ -1,6 +1,9 @@
-import { useQuery } from '@tanstack/react-query'
+import { useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useParams } from '@tanstack/react-router'
 import { getGroupDetail } from '../api/client'
+import { useClusters } from '../layout/AppShell'
+import { ResetOffsetsDialog } from '../components/ResetOffsetsDialog'
 import { CopyButton } from '../components/CopyButton'
 import { Panel } from '../components/Panel'
 import { Stat } from '../components/Stat'
@@ -15,8 +18,12 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
     queryFn: ({ signal }) => getGroupDetail(cluster, group, signal),
     refetchInterval: 10_000,
   })
+  const queryClient = useQueryClient()
+  const connection = useClusters().data?.clusters.find((c) => c.name === cluster)
+  const [resetting, setResetting] = useState(false)
   const rows = detail.data?.partitions ?? []
-  const topics = new Set(rows.map((p) => p.topic)).size
+  const topicNames = [...new Set(rows.map((p) => p.topic))].sort()
+  const topics = topicNames.length
   // Partitions it commits on, including the ones whose head we could not read.
   const partitionCount = rows.length + (detail.data?.unreadable_partitions ?? 0)
   const members = [...(detail.data?.members ?? [])].sort((a, b) => a.client_id.localeCompare(b.client_id))
@@ -31,15 +38,38 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
     }
   }
   return (
-    // Owns its own scrolling region — see OverviewPage's comment.
-    <div className="h-full space-y-4 overflow-y-auto">
+    // Like the topic page: header and the Group/Members cards are fixed, the
+    // partition lag card takes the rest and its table scrolls inside it.
+    <div className="flex h-full flex-col gap-4">
       <div className="flex items-center gap-3">
         <h1 className="flex items-center gap-1.5 font-mono text-lg font-semibold">
           {group}
           <CopyButton text={group} label={group} />
         </h1>
         <StalenessChip asOf={detail.data?.as_of ?? null} refreshing={detail.isFetching} failed={detail.isError} />
+        {detail.data && (
+          <button
+            type="button"
+            onClick={() => setResetting(true)}
+            className="ml-auto rounded border border-zinc-300 px-3 py-1 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+          >
+            Reset offsets
+          </button>
+        )}
       </div>
+      {resetting && (
+        <ResetOffsetsDialog
+          cluster={cluster}
+          group={group}
+          topics={topicNames}
+          connection={connection}
+          onClose={() => setResetting(false)}
+          onDone={() => {
+            setResetting(false)
+            void queryClient.invalidateQueries({ queryKey: ['group', cluster, group] })
+          }}
+        />
+      )}
       {/* Same shape as the overview page (owner ruling 2026-08-20): what this
           group consumes on the left, who is consuming it on the right, and the
           per-partition detail below. */}
@@ -107,46 +137,54 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
           )}
         </Panel>
       </div>
-      <Panel title="Partition lag" error={detail.error} loading={detail.isPending} hasData={detail.data !== undefined}>
-        <table className="w-full table-fixed break-all text-left font-mono text-sm">
-          <thead className="text-xs text-zinc-500">
-            <tr>
-              <th className="py-1">topic</th>
-              <th className="w-20">partition</th>
-              <th className="w-28">committed</th>
-              <th className="w-28">end</th>
-              <th className="w-28">lag</th>
-              <th className="w-[22%]">owner</th>
-            </tr>
-          </thead>
-          <tbody>
-            {detail.data?.partitions.map((p) => (
-              <tr
-                key={`${p.topic}-${p.partition}`}
-                data-testid="partition-row"
-                className="border-t border-zinc-100 dark:border-zinc-800"
-              >
-                <td className="py-1">
-                  <Link
-                    to="/c/$cluster/topics/$topic"
-                    params={{ cluster, topic: p.topic }}
-                    className="text-blue-600 hover:underline dark:text-blue-400"
-                  >
-                    {p.topic}
-                  </Link>
-                </td>
-                <td>{p.partition}</td>
-                <td>{p.committed_offset}</td>
-                <td>{p.end_offset}</td>
-                <td className={p.lag > 0 ? 'font-semibold' : 'text-zinc-400'}>{p.lag}</td>
-                <Owner
-                  client={ownerOf.get(`${p.topic}/${p.partition}`)}
-                  partial={ownershipIsPartial}
-                />
+      <Panel
+        title="Partition lag"
+        className="flex min-h-0 flex-1 flex-col"
+        error={detail.error}
+        loading={detail.isPending}
+        hasData={detail.data !== undefined}
+      >
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <table className="w-full table-fixed break-all text-left font-mono text-sm">
+            <thead className="sticky top-0 bg-white text-xs text-zinc-500 dark:bg-zinc-950">
+              <tr>
+                <th className="py-1">topic</th>
+                <th className="w-20">partition</th>
+                <th className="w-28">committed</th>
+                <th className="w-28">end</th>
+                <th className="w-28">lag</th>
+                <th className="w-[22%]">owner</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {detail.data?.partitions.map((p) => (
+                <tr
+                  key={`${p.topic}-${p.partition}`}
+                  data-testid="partition-row"
+                  className="border-t border-zinc-100 dark:border-zinc-800"
+                >
+                  <td className="py-1">
+                    <Link
+                      to="/c/$cluster/topics/$topic"
+                      params={{ cluster, topic: p.topic }}
+                      className="text-blue-600 hover:underline dark:text-blue-400"
+                    >
+                      {p.topic}
+                    </Link>
+                  </td>
+                  <td>{p.partition}</td>
+                  <td>{p.committed_offset}</td>
+                  <td>{p.end_offset}</td>
+                  <td className={p.lag > 0 ? 'font-semibold' : 'text-zinc-400'}>{p.lag}</td>
+                  <Owner
+                    client={ownerOf.get(`${p.topic}/${p.partition}`)}
+                    partial={ownershipIsPartial}
+                  />
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       </Panel>
     </div>
   )

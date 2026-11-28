@@ -4,6 +4,7 @@ use arne::api::app;
 use arne::cluster::{ClusterHandle, HealthStatus};
 use arne::config::Limits;
 use axum::http::StatusCode;
+use serde_json::json;
 use std::sync::Arc;
 use support::*;
 use tower::ServiceExt;
@@ -1707,6 +1708,295 @@ async fn overview_names_the_configured_bootstrap_servers() {
     let (status, body) = get_json(app(state), "/api/clusters/test/overview").await;
     assert_eq!(status, 200);
     assert_eq!(body["bootstrap"], bootstrap, "the address Arne was configured with: {body}");
+}
+
+#[tokio::test]
+async fn clusters_endpoint_states_whether_each_cluster_accepts_edits_and_how_to_reach_it() {
+    let bootstrap = start_kafka().await;
+    let mut editable = cluster_cfg("lab", "localhost:1");
+    editable.editable = true;
+    let mut secured = cluster_cfg("vault", "localhost:1");
+    secured.sasl = Some(arne::config::SaslConfig {
+        mechanism: arne::config::SaslMechanism::ScramSha512,
+        username: "app".into(),
+        password: "s3cret-pw".into(),
+        tls: true,
+    });
+    let state = state_for(&bootstrap, vec![editable, secured]);
+    let (status, body) = get_json(app(state), "/api/clusters").await;
+    assert_eq!(status, 200);
+    let clusters = body["clusters"].as_array().unwrap();
+    assert_eq!(clusters[0]["editable"], false, "read-only by default: {}", clusters[0]);
+    assert_eq!(clusters[0]["bootstrap"], bootstrap);
+    assert_eq!(clusters[0]["sasl"], json!(null));
+    assert_eq!(clusters[1]["editable"], true, "opted in: {}", clusters[1]);
+    // Enough to write a client.properties by hand; the credentials stay
+    // placeholders for the user to fill in, so neither half is reported.
+    assert_eq!(clusters[2]["sasl"], json!({ "mechanism": "SCRAM-SHA-512", "tls": true }));
+    assert!(!body.to_string().contains("s3cret"), "password leaked: {body}");
+}
+
+/// Three messages per partition at timestamps 1s, 2s, 3s, all consumed and
+/// committed by a group that then left — the shape every reset test starts from.
+async fn committed_group(bootstrap: &str, topic: &str, group: &str) {
+    create_topic(bootstrap, topic, 2).await;
+    for p in 0..2 {
+        for i in 1..=3 {
+            produce_at(bootstrap, topic, p, "k", "v", i * 1_000).await;
+        }
+    }
+    consume_and_commit(bootstrap, topic, group, 6).await;
+}
+
+#[tokio::test]
+async fn reset_preview_shows_each_partition_moving_from_committed_to_the_target() {
+    let bootstrap = start_kafka().await;
+    committed_group(&bootstrap, "reset-preview-topic", "reset-preview").await;
+    let state = state_for(&bootstrap, vec![]);
+    let preview = |body: serde_json::Value| {
+        let state = state.clone();
+        async move {
+            let (status, body) =
+                post_json(app(state), "/api/clusters/test/groups/reset-preview/reset-preview", body).await;
+            assert_eq!(status, 200, "{body}");
+            body
+        }
+    };
+    let targets = |body: &serde_json::Value| -> Vec<i64> {
+        let rows = body["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{body}");
+        for r in rows {
+            assert_eq!(r["topic"], "reset-preview-topic");
+            assert_eq!(r["committed"], 3, "{r}");
+        }
+        rows.iter().map(|r| r["target"].as_i64().unwrap()).collect()
+    };
+    let body = preview(json!({ "to": "earliest" })).await;
+    assert_eq!(targets(&body), [0, 0]);
+    assert!(
+        body["blocked"].as_str().unwrap().contains("editable"),
+        "a cluster that did not opt in says so: {body}"
+    );
+    assert_eq!(targets(&preview(json!({ "to": "latest" })).await), [3, 3]);
+    assert_eq!(targets(&preview(json!({ "to": "offset", "offset": 2 })).await), [2, 2]);
+    assert_eq!(
+        targets(&preview(json!({ "to": "offset", "offset": 100 })).await),
+        [3, 3],
+        "an offset past the end is clamped to it"
+    );
+    assert_eq!(targets(&preview(json!({ "to": "timestamp", "timestamp_ms": 2_000 })).await), [1, 1]);
+    assert_eq!(
+        targets(&preview(json!({ "to": "timestamp", "timestamp_ms": 9_000 })).await),
+        [3, 3],
+        "a timestamp after the last message resets to the end"
+    );
+}
+
+#[tokio::test]
+async fn reset_is_refused_on_a_cluster_that_did_not_opt_in() {
+    let bootstrap = start_kafka().await;
+    committed_group(&bootstrap, "reset-ro-topic", "reset-ro").await;
+    let state = state_for(&bootstrap, vec![]);
+    let (status, body) = post_json(
+        app(state.clone()),
+        "/api/clusters/test/groups/reset-ro/reset",
+        json!({ "offsets": [{ "topic": "reset-ro-topic", "partition": 0, "offset": 0 }] }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], "edits_disabled", "{body}");
+    let (_, detail) = get_json(app(state), "/api/clusters/test/groups/reset-ro").await;
+    assert!(
+        detail["partitions"].as_array().unwrap().iter().all(|p| p["committed_offset"] == 3),
+        "nothing moved: {detail}"
+    );
+}
+
+#[tokio::test]
+async fn reset_is_refused_while_the_group_has_live_members() {
+    let bootstrap = start_kafka().await;
+    create_topic(&bootstrap, "reset-live-topic", 1).await;
+    produce(&bootstrap, "reset-live-topic", 3).await;
+    let _live = spawn_live_consumer(&bootstrap, "reset-live-topic", "reset-live");
+    let state = state_editable(&bootstrap);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (_, body) = get_json(app(state.clone()), "/api/clusters/test/groups/reset-live").await;
+        if body["state"] == "Stable" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "reset-live never became stable: {body}");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let (status, body) = post_json(
+        app(state),
+        "/api/clusters/test/groups/reset-live/reset",
+        json!({ "offsets": [{ "topic": "reset-live-topic", "partition": 0, "offset": 0 }] }),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "group_active", "{body}");
+}
+
+#[tokio::test]
+async fn reset_moves_an_empty_groups_committed_offsets_and_the_page_shows_them() {
+    let bootstrap = start_kafka().await;
+    committed_group(&bootstrap, "reset-topic", "reset-group").await;
+    let state = state_editable(&bootstrap);
+    // The page was open before the reset: what it shows afterwards must be
+    // the new offsets, not a cached reading from before.
+    let (_, before) = get_json(app(state.clone()), "/api/clusters/test/groups/reset-group").await;
+    assert!(before["partitions"].as_array().unwrap().iter().all(|p| p["committed_offset"] == 3));
+    let (status, body) = post_json(
+        app(state.clone()),
+        "/api/clusters/test/groups/reset-group/reset",
+        json!({ "offsets": [
+            { "topic": "reset-topic", "partition": 0, "offset": 1 },
+            { "topic": "reset-topic", "partition": 1, "offset": 0 },
+        ] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["applied"].as_array().unwrap().len(), 2, "{body}");
+    let (_, after) = get_json(app(state), "/api/clusters/test/groups/reset-group").await;
+    let committed: std::collections::HashMap<i64, i64> = after["partitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["partition"].as_i64().unwrap(), p["committed_offset"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(committed.get(&0), Some(&1), "{after}");
+    assert_eq!(committed.get(&1), Some(&0), "{after}");
+}
+
+/// A registry that knows exactly the given subjects, each with one version
+/// of the given type (`None` = AVRO, which the real registry leaves implicit).
+async fn stub_registry(subjects: Vec<(&'static str, Option<&'static str>)>) -> String {
+    use axum::{Router, extract::Path, response::IntoResponse, routing::get};
+    let known: std::collections::HashMap<&'static str, Option<&'static str>> =
+        subjects.into_iter().collect();
+    let versions = known.clone();
+    let app = Router::new()
+        .route(
+            "/subjects/{subject}/versions",
+            get(move |Path(subject): Path<String>| {
+                let known = versions.clone();
+                async move {
+                    if known.contains_key(subject.as_str()) {
+                        axum::Json(serde_json::json!([1])).into_response()
+                    } else {
+                        axum::http::StatusCode::NOT_FOUND.into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/subjects/{subject}/versions/{version}",
+            get(move |Path((subject, _)): Path<(String, String)>| {
+                let known = known.clone();
+                async move {
+                    match known.get(subject.as_str()) {
+                        Some(kind) => axum::Json(serde_json::json!({
+                            "subject": subject, "id": 7, "version": 1,
+                            "schemaType": kind, "schema": "{}"
+                        }))
+                        .into_response(),
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn publish_is_refused_on_a_cluster_that_did_not_opt_in() {
+    let bootstrap = start_kafka().await;
+    create_topic(&bootstrap, "publish-ro-topic", 1).await;
+    let state = state_for(&bootstrap, vec![]);
+    let (status, check) =
+        get_json(app(state.clone()), "/api/clusters/test/topics/publish-ro-topic/publish-check").await;
+    assert_eq!(status, 200, "{check}");
+    assert!(check["blocked"].as_str().unwrap().contains("editable"), "{check}");
+    let (status, body) = post_json(
+        app(state),
+        "/api/clusters/test/topics/publish-ro-topic/publish",
+        json!({ "messages": [{ "key": null, "value": "hello", "headers": [], "partition": null }] }),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], "edits_disabled");
+}
+
+#[tokio::test]
+async fn publish_writes_each_message_where_asked_and_the_timeline_reads_them_back() {
+    let bootstrap = start_kafka().await;
+    create_topic(&bootstrap, "publish-topic", 2).await;
+    let state = state_editable(&bootstrap);
+    let (status, check) =
+        get_json(app(state.clone()), "/api/clusters/test/topics/publish-topic/publish-check").await;
+    assert_eq!(status, 200, "{check}");
+    assert_eq!(check["blocked"], serde_json::Value::Null, "{check}");
+    let (status, body) = post_json(
+        app(state.clone()),
+        "/api/clusters/test/topics/publish-topic/publish",
+        json!({ "messages": [
+            { "key": "k1", "value": "{\"n\":1}", "headers": [{ "key": "source", "value": "arne" }], "partition": 1 },
+            { "key": null, "value": null, "headers": [], "partition": 1 },
+        ] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let published = body["published"].as_array().unwrap();
+    assert_eq!(published.len(), 2, "{body}");
+    assert_eq!(published[0]["partition"], 1);
+    assert_eq!(published[0]["offset"], 0);
+    assert_eq!(published[1]["partition"], 1);
+    assert_eq!(published[1]["offset"], 1);
+    let events = collect_sse(
+        app(state),
+        "/api/clusters/test/topics/publish-topic/timeline?direction=back&limit=10&anchor=latest",
+        50,
+    )
+    .await;
+    let mut matches: Vec<&serde_json::Value> =
+        events.iter().filter(|(n, _)| n == "match").map(|(_, v)| v).collect();
+    matches.sort_by_key(|m| m["offset"].as_i64());
+    assert_eq!(matches.len(), 2, "events: {events:?}");
+    assert_eq!(matches[0]["key"]["text"], "k1", "{}", matches[0]);
+    assert_eq!(matches[0]["value"]["text"], "{\"n\":1}", "{}", matches[0]);
+    assert_eq!(matches[0]["headers"][0]["key"], "source");
+    assert_eq!(matches[0]["headers"][0]["value"], "arne");
+    assert_eq!(matches[1]["value"], serde_json::Value::Null, "a tombstone: {}", matches[1]);
+}
+
+#[tokio::test]
+async fn publish_is_refused_on_a_topic_whose_subject_holds_a_schema() {
+    let bootstrap = start_kafka().await;
+    create_topic(&bootstrap, "publish-avro-topic", 1).await;
+    create_topic(&bootstrap, "publish-plain-topic", 1).await;
+    let registry = stub_registry(vec![("publish-avro-topic-value", None)]).await;
+    let state = state_editable_with_registry(&bootstrap, Some(&registry));
+    let (_, check) =
+        get_json(app(state.clone()), "/api/clusters/test/topics/publish-avro-topic/publish-check").await;
+    assert_eq!(check["schema"]["value"], "AVRO", "{check}");
+    assert_eq!(check["schema"]["key"], serde_json::Value::Null, "{check}");
+    assert!(check["blocked"].as_str().unwrap().contains("AVRO"), "{check}");
+    let (status, body) = post_json(
+        app(state.clone()),
+        "/api/clusters/test/topics/publish-avro-topic/publish",
+        json!({ "messages": [{ "key": null, "value": "raw", "headers": [], "partition": null }] }),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "schema_topic", "{body}");
+    // A topic the registry knows nothing about is unaffected by its presence.
+    let (_, check) =
+        get_json(app(state), "/api/clusters/test/topics/publish-plain-topic/publish-check").await;
+    assert_eq!(check["blocked"], serde_json::Value::Null, "{check}");
 }
 
 #[tokio::test]

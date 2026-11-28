@@ -4,12 +4,13 @@ pub mod call_stats;
 pub mod ffi;
 pub mod group_lag_cache;
 pub mod keyed_cache;
+pub mod publish;
 pub mod registry;
 pub mod sampler;
 pub mod single_flight;
 pub mod snapshot;
 
-use crate::config::{ClusterConfig, SaslMechanism};
+use crate::config::ClusterConfig;
 use crate::message::schema_registry::SchemaRegistry;
 use rdkafka::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
@@ -67,14 +68,7 @@ pub fn build_client_config(cfg: &ClusterConfig) -> ClientConfig {
                 "security.protocol",
                 if s.tls { "sasl_ssl" } else { "sasl_plaintext" },
             );
-            cc.set(
-                "sasl.mechanism",
-                match s.mechanism {
-                    SaslMechanism::Plain => "PLAIN",
-                    SaslMechanism::ScramSha256 => "SCRAM-SHA-256",
-                    SaslMechanism::ScramSha512 => "SCRAM-SHA-512",
-                },
-            );
+            cc.set("sasl.mechanism", s.mechanism.name());
             cc.set("sasl.username", &s.username);
             cc.set("sasl.password", &s.password);
         }
@@ -487,6 +481,7 @@ mod tests {
             bootstrap: "b:9092".into(),
             sasl: None,
             schema_registry: None,
+            editable: false,
             broker_call_stats_ms: 0,
         }
     }
@@ -497,6 +492,7 @@ mod tests {
             bootstrap: bootstrap.into(),
             sasl: None,
             schema_registry: None,
+            editable: false,
             broker_call_stats_ms: 0,
         }
     }

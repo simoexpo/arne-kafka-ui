@@ -1,6 +1,9 @@
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useParams } from '@tanstack/react-router'
 import { getTopicDetail } from '../api/client'
+import { useClusters } from '../layout/AppShell'
+import { PublishDialog } from '../components/PublishDialog'
 import { CopyButton } from '../components/CopyButton'
 import { Panel } from '../components/Panel'
 import { StalenessChip } from '../components/StalenessChip'
@@ -15,6 +18,8 @@ type Tab = (typeof TABS)[number]
 
 export function TopicDetailView({ cluster, topic }: { cluster: string; topic: string }) {
   const [tab, setTab] = useTabParam<Tab>(TABS, 'Messages')
+  const [publishing, setPublishing] = useState(false)
+  const connection = useClusters().data?.clusters.find((c) => c.name === cluster)
   const detail = useQuery({
     queryKey: ['topic', cluster, topic],
     queryFn: ({ signal }) => getTopicDetail(cluster, topic, signal),
@@ -38,7 +43,19 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
         </h1>
         <StalenessChip asOf={detail.data?.as_of ?? null} refreshing={detail.isFetching} failed={detail.isError} />
         <AccessOps operations={detail.data?.authorized_operations ?? null} />
+        {detail.data && connection?.editable && (
+          <button
+            type="button"
+            onClick={() => setPublishing(true)}
+            className="ml-auto rounded border border-zinc-300 px-3 py-1 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+          >
+            Publish
+          </button>
+        )}
       </div>
+      {publishing && (
+        <PublishDialog cluster={cluster} topic={topic} onClose={() => setPublishing(false)} />
+      )}
       <div role="tablist" className="flex gap-1 border-b border-zinc-200 dark:border-zinc-800">
         {TABS.map((t) => (
           <button

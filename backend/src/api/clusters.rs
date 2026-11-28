@@ -18,6 +18,12 @@ pub async fn list(State(state): State<AppState>) -> Json<Value> {
                 "status": health.status,
                 "broker_count": health.broker_count,
                 "error": health.error,
+                // How Arne reaches it and whether it may change it — what a
+                // page needs to offer an action, or the CLI command and the
+                // client.properties to run it with. Never the credentials.
+                "bootstrap": h.config.bootstrap,
+                "sasl": h.config.sasl.as_ref().map(|s| json!({ "mechanism": s.mechanism.name(), "tls": s.tls })),
+                "editable": h.config.editable,
                 // The reading may be served from cache (stale-while-
                 // revalidate) — it states its own sample time.
                 "as_of": as_of,

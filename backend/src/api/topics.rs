@@ -75,3 +75,29 @@ pub async fn consumers(
     let handle = state.registry.get(&cluster)?;
     Ok(Json(admin::topic_consumers(handle, topic).await?))
 }
+
+pub async fn publish_check(
+    State(state): State<AppState>,
+    Path((cluster, topic)): Path<(String, String)>,
+) -> Result<Json<crate::cluster::publish::PublishCheck>, ApiError> {
+    let handle = state.registry.get(&cluster)?;
+    Ok(Json(crate::cluster::publish::publish_check(handle, topic).await?))
+}
+
+#[derive(serde::Deserialize)]
+pub struct PublishBody {
+    pub messages: Vec<crate::cluster::publish::NewMessage>,
+}
+
+pub async fn publish(
+    State(state): State<AppState>,
+    Path((cluster, topic)): Path<(String, String)>,
+    Json(body): Json<PublishBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let handle = state.registry.get(&cluster)?;
+    let published = crate::cluster::publish::publish(handle, topic, body.messages).await?;
+    Ok(Json(serde_json::json!({
+        "published": published,
+        "as_of": crate::util::now_ms(),
+    })))
+}

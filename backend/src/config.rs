@@ -39,6 +39,11 @@ pub struct ClusterConfig {
     pub sasl: Option<SaslConfig>,
     #[serde(default)]
     pub schema_registry: Option<SchemaRegistryConfig>,
+    /// Whether Arne may change this cluster (reset group offsets, publish).
+    /// Off unless the cluster opts in: a viewer that can write is a different
+    /// tool, and PROD must never become one by accident.
+    #[serde(default)]
+    pub editable: bool,
 }
 
 #[derive(Deserialize, Clone, PartialEq)]
@@ -72,6 +77,17 @@ pub enum SaslMechanism {
     ScramSha256,
     #[serde(rename = "SCRAM-SHA-512")]
     ScramSha512,
+}
+
+impl SaslMechanism {
+    /// The name Kafka clients use for it, in config files and on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            SaslMechanism::Plain => "PLAIN",
+            SaslMechanism::ScramSha256 => "SCRAM-SHA-256",
+            SaslMechanism::ScramSha512 => "SCRAM-SHA-512",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -309,6 +325,7 @@ clusters:
     schema_registry: { url: http://sr:8081 }
   - name: local
     bootstrap: localhost:9092
+    editable: true
 server: { port: 9000 }
 limits: { sampler_interval_secs: 5 }
 "#;
@@ -350,6 +367,13 @@ limits: { sampler_interval_secs: 5 }
         assert!(matches!(sasl.mechanism, SaslMechanism::ScramSha512));
         assert_eq!(cfg.clusters[1].sasl, None);
         assert_eq!(cfg.server.port, 9000);
+    }
+
+    #[test]
+    fn a_cluster_is_read_only_unless_it_opts_into_edits() {
+        let cfg = parse(GOOD).unwrap();
+        assert!(!cfg.clusters[0].editable, "prod never opted in");
+        assert!(cfg.clusters[1].editable, "local opted in");
     }
 
     #[test]

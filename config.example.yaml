@@ -9,5 +9,9 @@ clusters:
     # Diagnostic: report what Arne asked this cluster's brokers, per broker and
     # per API, at /api/clusters/<name>/broker-calls. 0 (default) = off.
     # broker_call_stats_ms: 2000
+    # Let Arne CHANGE this cluster: reset consumer group offsets and publish
+    # messages. Off by default — a cluster that does not opt in only ever gets
+    # the equivalent kafka-cli command to copy.
+    # editable: true
 server: { port: 8080 }
 limits: { sampler_interval_secs: 10, timeline_scan_budget: 250000 }

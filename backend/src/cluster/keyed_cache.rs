@@ -74,6 +74,15 @@ impl<K: Eq + Hash + Clone, V: Clone> KeyedCache<K, V> {
             .map(|e| e.value)
     }
 
+    /// Forgets a key: what Arne itself just changed must not be served from
+    /// a reading taken before the change.
+    pub fn remove(&self, key: &K) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
     pub fn insert(&self, key: K, value: V, now: i64) {
         self.insert_many([(key, value)], now);
     }

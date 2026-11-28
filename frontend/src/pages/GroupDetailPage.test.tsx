@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { screen } from '@testing-library/react'
+import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { renderWithRouter } from '../test/utils'
 import { GroupDetailView } from './GroupDetailPage'
@@ -9,6 +9,11 @@ import type { GroupDetail } from '../api/types'
 vi.mock('../api/client', async (importOriginal) => ({
   ...(await importOriginal<typeof client>()),
   getGroupDetail: vi.fn(),
+  getClusters: vi.fn().mockResolvedValue({
+    clusters: [{ name: 'prod', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, editable: true }],
+    version: null,
+  }),
+  previewReset: vi.fn(),
 }))
 
 describe('GroupDetailView', () => {
@@ -41,6 +46,27 @@ describe('GroupDetailView', () => {
     await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
     await screen.findByText('billing')
     expect(screen.queryByTestId('access-ops')).not.toBeInTheDocument()
+  })
+
+  it('only the partition lag table scrolls, never the page, like the topic page', async () => {
+    vi.mocked(client.getGroupDetail).mockResolvedValue(detail())
+    await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
+    const table = (await screen.findAllByTestId('partition-row'))[0].closest('table')!
+    expect(table.parentElement).toHaveClass('overflow-y-auto')
+    const lag = screen.getByText('Partition lag').closest('section')!
+    expect(lag).toHaveClass('min-h-0', 'flex-1')
+    expect(lag.parentElement).toHaveClass('h-full', 'flex-col')
+    expect(lag.parentElement).not.toHaveClass('overflow-y-auto')
+  })
+
+  it('offers to reset the offsets, previewing against the topics the group commits on', async () => {
+    vi.mocked(client.getGroupDetail).mockResolvedValue(detail())
+    vi.mocked(client.previewReset).mockResolvedValue({ group_id: 'billing', rows: [], blocked: null, as_of: Date.now() })
+    await renderWithRouter(<GroupDetailView cluster="prod" group="billing" />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Reset offsets' }))
+    const dialog = screen.getByRole('dialog', { name: 'reset offsets' })
+    expect(within(dialog).getByLabelText('topic')).toContainHTML('<option value="users">users</option>')
+    expect(within(dialog).getByTestId('cli-command')).toHaveTextContent('--bootstrap-server b:9092 --group billing')
   })
 
   // Owner ruling 2026-08-20: broker order is arbitrary and reshuffles between

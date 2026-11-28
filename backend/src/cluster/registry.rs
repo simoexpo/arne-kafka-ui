@@ -47,6 +47,7 @@ mod tests {
             bootstrap: "localhost:19092".into(),
             sasl: None,
             schema_registry: None,
+            editable: false,
             broker_call_stats_ms: 0,
         }
     }

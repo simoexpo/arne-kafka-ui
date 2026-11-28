@@ -6,7 +6,10 @@ pub mod subjects;
 pub mod topics;
 
 use crate::state::AppState;
-use axum::{Router, routing::get};
+use axum::{
+    Router,
+    routing::{get, post},
+};
 use tower_http::compression::CompressionLayer;
 
 pub fn app(state: AppState) -> Router {
@@ -27,6 +30,14 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/clusters/{cluster}/topics/{topic}/consumers",
             get(topics::consumers),
+        )
+        .route(
+            "/api/clusters/{cluster}/topics/{topic}/publish-check",
+            get(topics::publish_check),
+        )
+        .route(
+            "/api/clusters/{cluster}/topics/{topic}/publish",
+            post(topics::publish),
         )
         .route(
             "/api/clusters/{cluster}/topics/{topic}/throughput",
@@ -50,6 +61,14 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/clusters/{cluster}/groups/{group}",
             get(groups::detail),
+        )
+        .route(
+            "/api/clusters/{cluster}/groups/{group}/reset-preview",
+            post(groups::reset_preview),
+        )
+        .route(
+            "/api/clusters/{cluster}/groups/{group}/reset",
+            post(groups::reset),
         )
         .route(
             "/api/clusters/{cluster}/schema-registry",
@@ -101,6 +120,7 @@ mod tests {
             bootstrap: "localhost:1".into(),
             sasl: None,
             schema_registry: None,
+            editable: false,
             broker_call_stats_ms: 0,
         };
         AppState {

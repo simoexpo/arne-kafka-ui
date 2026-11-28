@@ -194,6 +194,7 @@ pub fn cluster_cfg(name: &str, bootstrap: &str) -> ClusterConfig {
         bootstrap: bootstrap.into(),
         sasl: None,
         schema_registry: None,
+        editable: false,
         broker_call_stats_ms: 0,
     }
 }
@@ -274,6 +275,21 @@ pub fn state_for(bootstrap: &str, extra: Vec<ClusterConfig>) -> AppState {
     state_with_limits(bootstrap, extra, Limits::default())
 }
 
+/// The test cluster with `editable: true` — the one way Arne may change it.
+pub fn state_editable(bootstrap: &str) -> AppState {
+    state_editable_with_registry(bootstrap, None)
+}
+
+pub fn state_editable_with_registry(bootstrap: &str, registry_url: Option<&str>) -> AppState {
+    let mut cfg = cluster_cfg("test", bootstrap);
+    cfg.editable = true;
+    cfg.schema_registry = registry_url.map(|url| arne::config::SchemaRegistryConfig { url: url.into() });
+    AppState {
+        registry: Arc::new(ClusterRegistry::from_config(vec![cfg]).unwrap()),
+        limits: Arc::new(Limits::default()),
+    }
+}
+
 /// Throughput sampling is demand-driven and rate-limited by
 /// `sampler_interval_secs`; a 0 interval makes every request sample, so a
 /// test can take two samples back to back instead of waiting out a window.
@@ -315,6 +331,28 @@ pub async fn get_with_headers(
 pub async fn get_json(app: Router, uri: &str) -> (StatusCode, serde_json::Value) {
     let res = app
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+pub async fn post_json(
+    app: Router,
+    uri: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
         .await
         .unwrap();
     let status = res.status();

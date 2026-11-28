@@ -1,3 +1,10 @@
+// How Arne authenticates to the cluster — what a client.properties for
+// the kafka-cli tools needs, minus the credentials, which never leave the server.
+export interface SaslInfo {
+  mechanism: string
+  tls: boolean
+}
+
 export interface ClusterHealth {
   name: string
   status: 'healthy' | 'unreachable'
@@ -5,6 +12,32 @@ export interface ClusterHealth {
   error: string | null
   // When this reading was sampled — the backend may serve it from cache.
   as_of?: number
+  // How Arne reaches the cluster, and whether it may change it (a cluster
+  // opts in with `editable: true`; otherwise pages hand out the CLI command).
+  bootstrap: string
+  sasl: SaslInfo | null
+  editable: boolean
+}
+
+export interface ResetRow {
+  topic: string
+  partition: number
+  committed: number
+  target: number
+}
+
+export interface ResetPreview {
+  group_id: string
+  rows: ResetRow[]
+  // Why the reset cannot run right now; null when it can.
+  blocked: string | null
+  as_of: number
+}
+
+export interface ResetOffset {
+  topic: string
+  partition: number
+  offset: number
 }
 export interface ClustersResponse {
   clusters: ClusterHealth[]
@@ -188,3 +221,26 @@ export interface MessageOut {
   headers: MessageHeader[]
 }
 export interface SseErrorData { code: string; message: string; cluster?: string | null; retriable?: boolean }
+
+export interface PublishCheck {
+  editable: boolean
+  // Schema type registered under <topic>-key / <topic>-value, null when none.
+  schema: { key: string | null; value: string | null }
+  // Why publishing cannot happen on this topic; null when it can.
+  blocked: string | null
+  as_of: number
+}
+
+export interface Published {
+  partition: number | null
+  offset: number | null
+  error: string | null
+}
+
+export interface NewMessage {
+  key: string | null
+  // null publishes a tombstone.
+  value: string | null
+  headers: { key: string; value: string }[]
+  partition: number | null
+}

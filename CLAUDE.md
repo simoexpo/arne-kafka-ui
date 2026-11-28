@@ -1,8 +1,11 @@
 # Arne — Kafka UI
 
-Fast, reliable Kafka UI for developers. Read-only v1: topic monitoring +
-message lookup. The code and its tests are the specification — there is no
-separate design document to keep in sync.
+Fast, reliable Kafka UI for developers: topic monitoring + message lookup.
+Read-only by default; a cluster that opts in with `editable: true` may have
+its consumer group offsets reset and messages published, always after a
+preview, never on a topic whose subject holds a schema. Every such page also
+hands out the equivalent kafka-cli command. The code and its tests are the
+specification — there is no separate design document to keep in sync.
 
 ## Stack
 

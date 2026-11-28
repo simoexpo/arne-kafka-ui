@@ -1126,6 +1126,7 @@ mod tests {
                 broker_call_stats_ms: 0,
                 sasl: None,
                 schema_registry: None,
+                editable: false,
             })
             .expect("a lazy client, never connected in these tests"),
         )

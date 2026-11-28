@@ -1,6 +1,6 @@
 import type {
   ClustersResponse, GroupDetail, GroupList, Overview, CompatibilityLevel, CompatibilityResult, RegistrySettings, SchemaIdSubject, SubjectDetail, SubjectList, SubjectStrategyInfo,
-  Throughput, TopicConsumers, TopicDetail, TopicList, GroupLagBatch,
+  Throughput, TopicConsumers, TopicDetail, TopicList, GroupLagBatch, ResetPreview, ResetOffset, PublishCheck, Published, NewMessage,
 } from './types'
 
 export class ApiError extends Error {
@@ -85,3 +85,13 @@ export const getCompatibilityLevel = (c: string, s: string, signal?: AbortSignal
   fetchJson<CompatibilityLevel>(`/api/clusters/${enc(c)}/subjects/${enc(s)}/compatibility`, signal)
 export const checkCompatibility = (c: string, s: string, schema: string, schemaType: string) =>
   fetchJson<CompatibilityResult>(`/api/clusters/${enc(c)}/subjects/${enc(s)}/compatibility`, undefined, { schema, schema_type: schemaType })
+
+export const previewReset = (c: string, g: string, body: { to: string; offset?: number; timestamp_ms?: number; topic: string | null }, signal?: AbortSignal) =>
+  fetchJson<ResetPreview>(`/api/clusters/${enc(c)}/groups/${enc(g)}/reset-preview`, signal, body)
+export const resetOffsets = (c: string, g: string, offsets: ResetOffset[]) =>
+  fetchJson<{ applied: ResetOffset[]; as_of: number }>(`/api/clusters/${enc(c)}/groups/${enc(g)}/reset`, undefined, { offsets })
+
+export const publishCheck = (c: string, t: string, signal?: AbortSignal) =>
+  fetchJson<PublishCheck>(`/api/clusters/${enc(c)}/topics/${enc(t)}/publish-check`, signal)
+export const publishMessages = (c: string, t: string, messages: NewMessage[]) =>
+  fetchJson<{ published: Published[]; as_of: number }>(`/api/clusters/${enc(c)}/topics/${enc(t)}/publish`, undefined, { messages })

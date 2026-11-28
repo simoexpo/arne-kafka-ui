@@ -500,6 +500,9 @@ pub fn committed_offsets_blocking(
 pub enum OffsetSpec {
     Earliest,
     Latest,
+    /// The first offset whose timestamp is at or after this many ms since the
+    /// epoch; a partition with nothing that late answers -1.
+    Timestamp(i64),
     /// "no offset specified" — for calls that read offsets rather than ask
     /// for a position (ListConsumerGroupOffsets).
     Invalid,
@@ -511,6 +514,7 @@ impl OffsetSpec {
             // librdkafka's RD_KAFKA_OFFSET_SPEC_* values
             OffsetSpec::Earliest => -2,
             OffsetSpec::Latest => -1,
+            OffsetSpec::Timestamp(ms) => ms,
             OffsetSpec::Invalid => -1001,
         }
     }
@@ -529,17 +533,26 @@ struct OwnedTpl(*mut rd::rd_kafka_topic_partition_list_t);
 
 impl OwnedTpl {
     fn build(partitions: &[(String, i32)], spec: OffsetSpec) -> Result<Self, ApiError> {
+        Self::with_offsets(partitions.iter().map(|(t, p)| (t.as_str(), *p, spec.as_offset())))
+    }
+
+    /// One entry per partition, each with its own offset — what an alter
+    /// request carries, where every partition moves to its own target.
+    fn with_offsets<'a>(
+        entries: impl IntoIterator<Item = (&'a str, i32, i64)>,
+    ) -> Result<Self, ApiError> {
         // SAFETY: the list is created here and owned by the returned guard.
         unsafe {
-            let tpl = rd::rd_kafka_topic_partition_list_new(partitions.len() as i32);
-            for (topic, partition) in partitions {
-                let name = CString::new(topic.as_str()).map_err(|_| {
+            let tpl = rd::rd_kafka_topic_partition_list_new(0);
+            let guard = Self(tpl);
+            for (topic, partition, offset) in entries {
+                let name = CString::new(topic).map_err(|_| {
                     ApiError::kafka("", format!("topic name contains a NUL byte: {topic:?}"))
                 })?;
-                let entry = rd::rd_kafka_topic_partition_list_add(tpl, name.as_ptr(), *partition);
-                (*entry).offset = spec.as_offset();
+                let entry = rd::rd_kafka_topic_partition_list_add(tpl, name.as_ptr(), partition);
+                (*entry).offset = offset;
             }
-            Ok(Self(tpl))
+            Ok(guard)
         }
     }
 }
@@ -548,6 +561,98 @@ impl Drop for OwnedTpl {
     fn drop(&mut self) {
         // SAFETY: created in `build`, destroyed once.
         unsafe { rd::rd_kafka_topic_partition_list_destroy(self.0) };
+    }
+}
+
+/// Moves a group's committed offsets to the given positions in one
+/// AlterConsumerGroupOffsets. The coordinator refuses a group with live
+/// members; callers check that first so the refusal is explained, not
+/// merely reported. Every partition must succeed: a partial move is
+/// reported as an error naming the partitions that did not.
+pub fn alter_consumer_group_offsets_blocking(
+    handle: &ClusterHandle,
+    group: &str,
+    offsets: &[(String, i32, i64)],
+    timeout: Duration,
+) -> Result<(), ApiError> {
+    if offsets.is_empty() {
+        return Ok(());
+    }
+    let call = AdminCall::new(
+        handle,
+        rd::rd_kafka_admin_op_t::RD_KAFKA_ADMIN_OP_ALTERCONSUMERGROUPOFFSETS,
+        timeout,
+    )?;
+    let tpl = OwnedTpl::with_offsets(offsets.iter().map(|(t, p, o)| (t.as_str(), *p, *o)))?;
+    let group_id = CString::new(group).map_err(|_| {
+        ApiError::kafka(
+            &handle.name,
+            format!("group id contains a NUL byte: {group:?}"),
+        )
+    })?;
+    // SAFETY: the request copies the list; it is destroyed after the call
+    // returns, and the event is ours to read until dropped.
+    unsafe {
+        let request = rd::rd_kafka_AlterConsumerGroupOffsets_new(group_id.as_ptr(), tpl.0);
+        let mut requests = [request];
+        rd::rd_kafka_AlterConsumerGroupOffsets(
+            call.rk,
+            requests.as_mut_ptr(),
+            1,
+            call.options,
+            call.queue,
+        );
+        let event = call.wait(timeout, &handle.name, "reset offsets");
+        rd::rd_kafka_AlterConsumerGroupOffsets_destroy(request);
+        let event = event?;
+        let result = rd::rd_kafka_event_AlterConsumerGroupOffsets_result(event.0);
+        if result.is_null() {
+            return Err(ApiError::kafka(
+                &handle.name,
+                "reset offsets: unexpected result type",
+            ));
+        }
+        let mut count = 0usize;
+        let groups = rd::rd_kafka_AlterConsumerGroupOffsets_result_groups(result, &mut count);
+        let mut failed = Vec::new();
+        for i in 0..count {
+            let group_result = *groups.add(i);
+            let err = rd::rd_kafka_group_result_error(group_result);
+            if !err.is_null()
+                && rd::rd_kafka_error_code(err) as i32
+                    != rd::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR as i32
+            {
+                let detail = cstr_to_string(rd::rd_kafka_error_string(err));
+                return Err(ApiError::broker_refused(
+                    &handle.name,
+                    format!("reset offsets: {detail}"),
+                ));
+            }
+            let tpl = rd::rd_kafka_group_result_partitions(group_result);
+            if tpl.is_null() {
+                continue;
+            }
+            let tpl = &*tpl;
+            for j in 0..tpl.cnt as usize {
+                let tp = &*tpl.elems.add(j);
+                if tp.err as i32 != rd::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR as i32 {
+                    failed.push(format!(
+                        "{}/{}: {}",
+                        cstr_to_string(tp.topic),
+                        tp.partition,
+                        cstr_to_string(rd::rd_kafka_err2str(tp.err))
+                    ));
+                }
+            }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(ApiError::broker_refused(
+                &handle.name,
+                format!("reset offsets: {}", failed.join(", ")),
+            ))
+        }
     }
 }
 

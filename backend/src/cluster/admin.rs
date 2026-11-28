@@ -1402,6 +1402,179 @@ fn overview_blocking(handle: &ClusterHandle) -> Result<Overview, ApiError> {
     }
 }
 
+/// Where a reset moves a group's committed offsets to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResetTarget {
+    Earliest,
+    Latest,
+    /// The same offset on every partition, clamped into each partition's
+    /// current range — what `kafka-consumer-groups --to-offset` does.
+    Offset(i64),
+    /// The first message at or after this instant; a partition with nothing
+    /// that late moves to its end.
+    Timestamp(i64),
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq)]
+pub struct ResetRow {
+    pub topic: String,
+    pub partition: i32,
+    pub committed: i64,
+    pub target: i64,
+}
+
+/// What a reset WOULD do, partition by partition, and why it cannot be done
+/// right now (`blocked`) — the cluster never opted in, or the group still has
+/// members. Costs one ListConsumerGroupOffsets, one or two ListOffsets, and
+/// one DescribeConsumerGroups when the cluster is editable.
+#[derive(Debug, Serialize)]
+pub struct ResetPreview {
+    pub group_id: String,
+    pub rows: Vec<ResetRow>,
+    pub blocked: Option<String>,
+    pub as_of: i64,
+}
+
+pub async fn reset_preview(
+    handle: Arc<ClusterHandle>,
+    group: String,
+    target: ResetTarget,
+    topic: Option<String>,
+) -> Result<ResetPreview, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let committed = ffi::committed_offsets_blocking(&handle, &group, None, ADMIN_TIMEOUT)?;
+        if committed.is_empty() {
+            return Err(ApiError::group_not_found(&handle.name, &group));
+        }
+        let mut partitions: Vec<(String, i32, i64)> = committed
+            .into_iter()
+            .filter(|((t, _), _)| topic.as_ref().is_none_or(|wanted| wanted == t))
+            .map(|((t, p), o)| (t, p, o))
+            .collect();
+        if partitions.is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "group '{group}' has no committed offsets on topic '{}'",
+                topic.unwrap_or_default()
+            )));
+        }
+        partitions.sort();
+        let wanted: Vec<(String, i32)> = partitions.iter().map(|(t, p, _)| (t.clone(), *p)).collect();
+        let targets = reset_targets(&handle, &wanted, target)?;
+        let rows = partitions
+            .into_iter()
+            .map(|(topic, partition, committed)| {
+                let target = *targets.get(&(topic.clone(), partition)).ok_or_else(|| {
+                    ApiError::kafka(
+                        &handle.name,
+                        format!("could not read the offsets of {topic}/{partition}"),
+                    )
+                })?;
+                Ok(ResetRow {
+                    topic,
+                    partition,
+                    committed,
+                    target,
+                })
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        let blocked = reset_blocker(&handle, &group)?.map(|e| e.message);
+        Ok(ResetPreview {
+            group_id: group,
+            rows,
+            blocked,
+            as_of: now_ms(),
+        })
+    })
+    .await
+    .map_err(ApiError::task_join)?
+}
+
+type OffsetsByPartition = HashMap<(String, i32), i64>;
+
+fn offsets_for(
+    handle: &ClusterHandle,
+    wanted: &[(String, i32)],
+    spec: ffi::OffsetSpec,
+) -> Result<OffsetsByPartition, ApiError> {
+    Ok(ffi::list_offsets_blocking(handle, wanted, spec, ADMIN_TIMEOUT)?
+        .into_iter()
+        .filter(|p| p.error.is_none())
+        .map(|p| ((p.topic, p.partition), p.offset))
+        .collect())
+}
+
+fn reset_targets(
+    handle: &ClusterHandle,
+    wanted: &[(String, i32)],
+    target: ResetTarget,
+) -> Result<OffsetsByPartition, ApiError> {
+    Ok(match target {
+        ResetTarget::Earliest => offsets_for(handle, wanted, ffi::OffsetSpec::Earliest)?,
+        ResetTarget::Latest => offsets_for(handle, wanted, ffi::OffsetSpec::Latest)?,
+        ResetTarget::Offset(offset) => {
+            let lo = offsets_for(handle, wanted, ffi::OffsetSpec::Earliest)?;
+            let hi = offsets_for(handle, wanted, ffi::OffsetSpec::Latest)?;
+            lo.into_iter()
+                .filter_map(|(key, lo)| hi.get(&key).map(|&hi| (key, offset.clamp(lo, hi))))
+                .collect()
+        }
+        ResetTarget::Timestamp(ts) => {
+            let at = offsets_for(handle, wanted, ffi::OffsetSpec::Timestamp(ts))?;
+            let hi = offsets_for(handle, wanted, ffi::OffsetSpec::Latest)?;
+            at.into_iter()
+                .filter_map(|(key, at)| {
+                    hi.get(&key)
+                        .map(|&hi| (key, if at < 0 { hi } else { at }))
+                })
+                .collect()
+        }
+    })
+}
+
+/// Why a reset cannot happen now, or `None` when it can. The group is
+/// described FRESH, never from cache: a member that joined a second ago is
+/// exactly what this must catch.
+fn reset_blocker(handle: &ClusterHandle, group: &str) -> Result<Option<ApiError>, ApiError> {
+    if !handle.config.editable {
+        return Ok(Some(ApiError::edits_disabled(&handle.name)));
+    }
+    let members = ffi::describe_consumer_group_blocking(handle, group, ADMIN_TIMEOUT)?
+        .map_or(0, |d| d.members.len());
+    Ok((members > 0).then(|| ApiError::group_active(&handle.name, group, members)))
+}
+
+/// Moves the group's committed offsets to exactly the positions given — the
+/// ones a preview showed — and forgets every cached reading of the group, so
+/// the next page load states the new truth. One DescribeConsumerGroups and
+/// one AlterConsumerGroupOffsets.
+pub async fn reset_offsets(
+    handle: Arc<ClusterHandle>,
+    group: String,
+    offsets: Vec<(String, i32, i64)>,
+) -> Result<Vec<(String, i32, i64)>, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        if offsets.is_empty() {
+            return Err(ApiError::bad_request("nothing to reset: no offsets given"));
+        }
+        if let Some(blocker) = reset_blocker(&handle, &group)? {
+            return Err(blocker);
+        }
+        ffi::alter_consumer_group_offsets_blocking(&handle, &group, &offsets, ADMIN_TIMEOUT)?;
+        tracing::info!(
+            cluster = %handle.name,
+            group = %group,
+            partitions = offsets.len(),
+            "reset consumer group offsets"
+        );
+        handle.group_lag.remove(&group);
+        handle.group_detail_cache.remove(&group);
+        handle.group_description.remove(&group);
+        Ok(offsets)
+    })
+    .await
+    .map_err(ApiError::task_join)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::group_lag_cache::Classification;
@@ -1419,6 +1592,7 @@ mod tests {
                 tls: true,
             }),
             schema_registry: None,
+            editable: false,
             broker_call_stats_ms: 0,
         }
     }

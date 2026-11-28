@@ -135,6 +135,46 @@ impl ApiError {
             retriable: false,
         }
     }
+    /// The cluster never opted into edits (`editable: true` in its config),
+    /// so Arne will not change it — whatever the key could do.
+    pub fn edits_disabled(cluster: &str) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "edits_disabled",
+            message: format!(
+                "cluster '{cluster}' is read-only: it has not opted into edits (editable: true)"
+            ),
+            cluster: Some(cluster.into()),
+            retriable: false,
+        }
+    }
+    /// A group with live members cannot have its offsets moved from outside:
+    /// the coordinator would refuse, and the members would overwrite it anyway.
+    pub fn group_active(cluster: &str, group: &str, members: usize) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "group_active",
+            message: format!(
+                "group '{group}' has {members} live member(s); stop them before resetting its offsets"
+            ),
+            cluster: Some(cluster.into()),
+            retriable: false,
+        }
+    }
+    /// The topic's subject holds a schema, so the right payload is a
+    /// registry-framed, schema-encoded one — which Arne cannot produce yet. A
+    /// plain string there would be a corrupt record for every consumer.
+    pub fn schema_topic(cluster: &str, topic: &str, kind: &str) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "schema_topic",
+            message: format!(
+                "topic '{topic}' has a registered {kind} schema; publishing to schema-encoded topics is not available yet"
+            ),
+            cluster: Some(cluster.into()),
+            retriable: false,
+        }
+    }
     pub fn kafka(cluster: &str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_GATEWAY,
