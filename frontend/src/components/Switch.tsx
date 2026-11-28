@@ -4,14 +4,15 @@
 // Tailwind track/thumb markup — nothing enforced they'd keep agreeing. This
 // is a consistency guarantee only: no visual change from either page's
 // previous rendering.
-export function Switch({ checked, label, ariaLabel, onChange }: {
+export function Switch({ checked, label, ariaLabel, title, onChange }: {
   checked: boolean
   label: string
   ariaLabel?: string
+  title?: string
   onChange: () => void
 }) {
   return (
-    <label className="inline-flex w-fit items-center gap-2 text-sm text-zinc-500">
+    <label title={title} className="inline-flex w-fit items-center gap-2 text-sm text-zinc-500">
       <button
         type="button"
         role="switch"

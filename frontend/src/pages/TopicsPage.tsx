@@ -52,6 +52,7 @@ export function TopicsView({ cluster }: { cluster: string }) {
         <Switch
           checked={showInternal}
           label="show internal"
+          title="hidden: Kafka's own __ topics, the schema registry's _schemas, and Kafka Streams changelog, repartition and join topics (best effort: only those its naming or application group proves)"
           onChange={() => {
             setShowInternal((v) => !v)
             window.reset()

@@ -562,13 +562,18 @@ async fn a_second_look_inside_the_window_costs_the_brokers_nothing() {
     consume_and_commit(&bootstrap, "tier-topic", "tier-group", 2).await;
     let state = state_with_call_stats(&bootstrap);
 
-    // Cold: the topic list must actually ask.
+    // Cold: the topic list must actually ask — for the topics, and for the
+    // group roster its Streams-internal rule reads.
     let before = broker_calls(&state).await;
     get_json(app(state.clone()), "/api/clusters/test/topics").await;
     let cold = calls_since(&state, &before).await;
     assert!(
         cold.get("Metadata").copied().unwrap_or(0) >= 1,
         "a cold topic list asks: {cold:?}"
+    );
+    assert!(
+        cold.get("ListGroups").copied().unwrap_or(0) >= 1,
+        "a cold topic list reads the roster once: {cold:?}"
     );
 
     // Warm: five more viewers of the same page, still inside the window.
@@ -579,13 +584,15 @@ async fn a_second_look_inside_the_window_costs_the_brokers_nothing() {
     let warm = calls_since(&state, &before).await;
     assert!(warm.is_empty(), "five more viewers cost nothing: {warm:?}");
 
-    // The consumers list and a topic's activity tab read ONE roster.
+    // The topic list, the consumers list and a topic's activity tab read
+    // ONE roster: the consumers list rides the one the topic list warmed.
     let before = broker_calls(&state).await;
     get_json(app(state.clone()), "/api/clusters/test/groups").await;
     let listed = calls_since(&state, &before).await;
-    assert!(
-        listed.get("ListGroups").copied().unwrap_or(0) >= 1,
-        "a cold group list asks: {listed:?}"
+    assert_eq!(
+        listed.get("ListGroups").copied().unwrap_or(0),
+        0,
+        "the group list shares the roster the topic list read: {listed:?}"
     );
 
     let before = broker_calls(&state).await;
@@ -1734,6 +1741,29 @@ async fn clusters_endpoint_states_whether_each_cluster_accepts_edits_and_how_to_
     // placeholders for the user to fill in, so neither half is reported.
     assert_eq!(clusters[2]["sasl"], json!({ "mechanism": "SCRAM-SHA-512", "tls": true }));
     assert!(!body.to_string().contains("s3cret"), "password leaked: {body}");
+}
+
+/// A Streams application's changelog is internal only while its group (the
+/// application id) exists; a stranger's `-changelog` topic is a user topic.
+#[tokio::test]
+async fn topics_inventory_hides_kafka_streams_bookkeeping_behind_its_application_group() {
+    let bootstrap = start_kafka().await;
+    committed_group(&bootstrap, "ks-input", "ks-app").await;
+    create_topic(&bootstrap, "ks-app-store-changelog", 1).await;
+    create_topic(&bootstrap, "nobody-store-changelog", 1).await;
+    create_topic(&bootstrap, "gone-KSTREAM-REDUCE-STATE-STORE-0000000003-changelog", 1).await;
+    let state = state_for(&bootstrap, vec![]);
+    let (status, body) = get_json(app(state), "/api/clusters/test/topics").await;
+    assert_eq!(status, 200);
+    let internal = |name: &str| {
+        body["topics"].as_array().unwrap().iter().find(|t| t["name"] == name).expect(name)["internal"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(internal("ks-app-store-changelog"), "{body}");
+    assert!(internal("gone-KSTREAM-REDUCE-STATE-STORE-0000000003-changelog"));
+    assert!(!internal("nobody-store-changelog"));
+    assert!(!internal("ks-input"));
 }
 
 /// Three messages per partition at timestamps 1s, 2s, 3s, all consumed and

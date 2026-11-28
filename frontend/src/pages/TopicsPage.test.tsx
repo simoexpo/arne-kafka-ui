@@ -128,6 +128,16 @@ describe('TopicsView', () => {
     expect(screen.queryByText('public.audit')).not.toBeInTheDocument()
   })
 
+  it('the show-internal switch says what it hides', async () => {
+    vi.mocked(client.getTopics).mockResolvedValue(topics)
+    await renderWithRouter(<TopicsView cluster="prod" />)
+    await screen.findByText('orders')
+    expect(screen.getByRole('switch', { name: /internal/i }).closest('label')).toHaveAttribute(
+      'title',
+      "hidden: Kafka's own __ topics, the schema registry's _schemas, and Kafka Streams changelog, repartition and join topics (best effort: only those its naming or application group proves)",
+    )
+  })
+
   it('show-internal switch label is content-sized, not stretched to fill the row', async () => {
     vi.mocked(client.getTopics).mockResolvedValue(topics)
     await renderWithRouter(<TopicsView cluster="prod" />)

@@ -31,6 +31,39 @@ fn is_internal_topic(name: &str) -> bool {
     name.starts_with("__") || name == "_schemas"
 }
 
+/// Kafka Streams' bookkeeping (owner ruling 2026-11-04) hides with Kafka's
+/// own: changelog, repartition and foreign-key-join topics. A `-changelog`
+/// suffix alone proves nothing — anyone can name a topic that way — so a
+/// topic counts only with Streams' fingerprint on it: the auto-generated
+/// operator name (`…-KSTREAM-<OP>-<10 digits>-…`), or its application id,
+/// which is the application's consumer group, as a whole prefix segment.
+/// A user-named store of an application whose group is gone stays visible:
+/// that is a leftover, and leftovers are for seeing.
+fn is_streams_internal_topic(name: &str, groups: &std::collections::HashSet<&str>) -> bool {
+    let streams_suffix = name.ends_with("-changelog")
+        || name.ends_with("-repartition")
+        || (name.ends_with("-topic")
+            && (name.contains("-SUBSCRIPTION-REGISTRATION-")
+                || name.contains("-SUBSCRIPTION-RESPONSE-")));
+    streams_suffix
+        && (has_operator_fingerprint(name)
+            || groups
+                .iter()
+                .any(|g| name.len() > g.len() && name.starts_with(g) && name.as_bytes()[g.len()] == b'-'))
+}
+
+fn has_operator_fingerprint(name: &str) -> bool {
+    let Some((stem, _suffix)) = name.rsplit_once('-') else {
+        return false;
+    };
+    let Some((head, index)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    index.len() == 10
+        && index.bytes().all(|b| b.is_ascii_digit())
+        && (head.contains("-KSTREAM-") || head.contains("-KTABLE-"))
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct TopicList {
     pub topics: Vec<TopicSummary>,
@@ -61,6 +94,14 @@ fn list_topics_blocking(handle: &ClusterHandle) -> Result<TopicList, ApiError> {
             .consumer()
             .fetch_metadata(None, ADMIN_TIMEOUT)
             .map_err(|e| error::from_kafka(&handle.name, "fetch metadata", &e))?;
+        // Who exists, for the Streams rule: the same roster the consumers
+        // page reads, so it costs nothing while that is warm. Its failure
+        // only narrows the rule to the fingerprint — never blanks the list.
+        let roster = group_roster_cached(handle, GROUPS_TTL_MS).ok();
+        let groups: std::collections::HashSet<&str> = roster
+            .iter()
+            .flat_map(|r| r.groups.iter().map(|g| g.group_id.as_str()))
+            .collect();
         let mut topics = Vec::new();
         for t in md.topics() {
             topics.push(TopicSummary {
@@ -77,7 +118,7 @@ fn list_topics_blocking(handle: &ClusterHandle) -> Result<TopicList, ApiError> {
                     .map(|p| p.isr().len())
                     .min()
                     .unwrap_or(0) as i32,
-                internal: is_internal_topic(t.name()),
+                internal: is_internal_topic(t.name()) || is_streams_internal_topic(t.name(), &groups),
             });
         }
         topics.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1580,6 +1621,34 @@ mod tests {
     use super::super::group_lag_cache::Classification;
     use super::super::{ClusterHealth, HealthStatus};
     use super::*;
+
+    /// Owner ruling 2026-11-04: Kafka Streams' bookkeeping topics hide with
+    /// Kafka's own. A suffix alone is not proof, so a topic counts only when
+    /// Streams' fingerprint is on it: either its auto-generated operator
+    /// name, or the application id (= its consumer group) as prefix. A
+    /// leftover of an application whose group is gone stays visible —
+    /// that is exactly when someone should see it.
+    #[test]
+    fn streams_internal_topics_need_the_operator_fingerprint_or_the_application_group() {
+        let groups: std::collections::HashSet<&str> = ["shop-stream", "crm"].into_iter().collect();
+        // auto-generated operator names, group or not
+        assert!(is_streams_internal_topic("x-KSTREAM-REDUCE-STATE-STORE-0000000003-changelog", &groups));
+        assert!(is_streams_internal_topic("x-KTABLE-SUPPRESS-STATE-STORE-0000000006-changelog", &groups));
+        assert!(is_streams_internal_topic("x-KSTREAM-KEY-SELECT-0000000012-repartition", &groups));
+        assert!(is_streams_internal_topic("x-KTABLE-FK-JOIN-SUBSCRIPTION-REGISTRATION-0000000005-topic", &groups));
+        assert!(is_streams_internal_topic("x-KTABLE-FK-JOIN-SUBSCRIPTION-RESPONSE-0000000009-topic", &groups));
+        // user-named stores: only with the application's group present
+        assert!(is_streams_internal_topic("shop-stream-billing-changelog", &groups));
+        assert!(is_streams_internal_topic("shop-stream-billing-repartition", &groups));
+        assert!(!is_streams_internal_topic("product-stream-billing-changelog", &groups));
+        // the group must be a whole prefix segment, and the suffix is required
+        assert!(!is_streams_internal_topic("crmabc-store-changelog", &groups));
+        assert!(!is_streams_internal_topic("crm-invoices", &groups));
+        assert!(!is_streams_internal_topic("crm-KSTREAM-AGGREGATE-STATE-STORE-0000000001", &groups));
+        // a human topic that merely ends like one
+        assert!(!is_streams_internal_topic("orders-changelog", &groups));
+        assert!(!is_streams_internal_topic("x-KSTREAM-changelog", &groups));
+    }
 
     fn sasl_cluster(username: &str) -> crate::config::ClusterConfig {
         crate::config::ClusterConfig {
