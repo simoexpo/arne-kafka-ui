@@ -70,3 +70,13 @@ export function planJump(target: JumpTarget, pageLimit: number): JumpPlan {
       }
   }
 }
+
+// A filter change that reads the window again keeps only one thing of where
+// the reader was: a window opened at the beginning stays at the beginning.
+// After an offset or timestamp jump it reads from the newest messages, not
+// from the old jump target.
+export function planReread(anchorContext: AnchorContext, pageLimit: number): Pick<JumpPlan, 'attach' | 'params'> {
+  return anchorContext === 'beginning'
+    ? { attach: false, params: { direction: 'forward', limit: pageLimit, anchor: 'beginning' } }
+    : { attach: true, params: { direction: 'back', limit: pageLimit, anchor: 'latest' } }
+}

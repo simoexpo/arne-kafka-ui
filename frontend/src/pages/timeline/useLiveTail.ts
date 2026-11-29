@@ -3,7 +3,9 @@ import type { RefObject } from 'react'
 import { ApiError } from '../../api/client'
 import { tailTopic } from '../../api/sse'
 import type { MessageOut } from '../../api/types'
+import type { Inspections } from '../../lib/timeline/inspections'
 import type { PauseReason } from '../../lib/timeline/model'
+import { routeOfLiveMessage } from '../../lib/timeline/pauseMachine'
 
 export interface UseLiveTailDeps {
   // Refs, never plain values: the mount effect below runs once per
@@ -12,11 +14,7 @@ export interface UseLiveTailDeps {
   predicateRef: RefObject<(m: MessageOut) => boolean>
   attachedRef: RefObject<boolean>
   pauseReasonRef: RefObject<PauseReason>
-  // True while at least one message row is expanded (
-  // "Inspection pause"): forces buffering even in the ordinarily "merge
-  // live" case (attached, unpaused) — an open inspection is a stronger
-  // "don't move things" signal than either of those.
-  inspectingRef: RefObject<boolean>
+  inspectionsRef: RefObject<Inspections>
   onLiveInsert: (m: MessageOut) => void
   onBuffer: (m: MessageOut) => void
   onChange: () => void
@@ -48,11 +46,13 @@ export function useLiveTail(
     const handle = tailTopic(cluster, topic, {
       onMessage: (m) => {
         if (!deps.predicateRef.current(m)) return
-        if (deps.attachedRef.current && deps.pauseReasonRef.current === 'none' && !deps.inspectingRef.current) {
-          deps.onLiveInsert(m)
-        } else {
-          deps.onBuffer(m)
-        }
+        const route = routeOfLiveMessage({
+          attached: deps.attachedRef.current,
+          pauseReason: deps.pauseReasonRef.current,
+          inspecting: deps.inspectionsRef.current.size > 0,
+        })
+        if (route === 'window') deps.onLiveInsert(m)
+        else deps.onBuffer(m)
         deps.onChange()
       },
       onError: (e) => {

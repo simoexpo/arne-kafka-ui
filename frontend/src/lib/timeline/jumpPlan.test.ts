@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { planJump } from './jumpPlan'
+import { planJump, planReread } from './jumpPlan'
 
 const PAGE_LIMIT = 100
 
@@ -45,6 +45,22 @@ describe('planJump', () => {
       attach: false,
       highlight: null,
       params: { direction: 'forward', limit: PAGE_LIMIT, anchor: 'timestamp', ts_ms: 12345 },
+    })
+  })
+})
+
+describe('planReread', () => {
+  it('a window opened at the beginning is read again from the beginning, forward and detached', () => {
+    expect(planReread('beginning', PAGE_LIMIT)).toEqual({
+      attach: false,
+      params: { direction: 'forward', limit: PAGE_LIMIT, anchor: 'beginning' },
+    })
+  })
+
+  it('any other window is read again from the newest messages, backward and attached', () => {
+    expect(planReread('default', PAGE_LIMIT)).toEqual({
+      attach: true,
+      params: { direction: 'back', limit: PAGE_LIMIT, anchor: 'latest' },
     })
   })
 })

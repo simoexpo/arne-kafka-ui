@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { nextPause } from './pauseMachine'
+import { nextPause, routeOfLiveMessage } from './pauseMachine'
 
 // Every table entry below states `inspecting` explicitly (
 // "Inspection pause") even where a case doesn't exercise it — a decision
@@ -330,5 +330,26 @@ describe('nextPause', () => {
         scrollTop: false,
       })
     })
+  })
+})
+
+describe('routeOfLiveMessage', () => {
+  const flowing = { pauseReason: 'none' as const, attached: true, inspecting: false }
+
+  it('goes into the window while attached, not paused and no row is open', () => {
+    expect(routeOfLiveMessage(flowing)).toBe('window')
+  })
+
+  it('is buffered while the window is detached from the newest messages', () => {
+    expect(routeOfLiveMessage({ ...flowing, attached: false })).toBe('buffer')
+  })
+
+  it('is buffered while paused, by the reader or by scrolling away', () => {
+    expect(routeOfLiveMessage({ ...flowing, pauseReason: 'explicit' })).toBe('buffer')
+    expect(routeOfLiveMessage({ ...flowing, pauseReason: 'auto' })).toBe('buffer')
+  })
+
+  it('is buffered while a row is open for inspection', () => {
+    expect(routeOfLiveMessage({ ...flowing, inspecting: true })).toBe('buffer')
   })
 })

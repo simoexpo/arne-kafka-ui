@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { decidePostPage, type PostPageInput } from './postPage'
+import { decideAfterStalePage, decidePostPage, type PostPageInput } from './postPage'
 
 const base: PostPageInput = {
   error: false,
@@ -49,5 +49,25 @@ describe('decidePostPage', () => {
       kind: 'continue',
       cursor: 'c2',
     })
+  })
+})
+
+describe('decideAfterStalePage', () => {
+  const input = { nextCursor: 'c1' as string | null, iteration: 0, iterationCap: 20 }
+
+  it('asks for the same stretch again from the fresh position', () => {
+    expect(decideAfterStalePage(input)).toEqual({ kind: 'continue', cursor: 'c1' })
+  })
+
+  it('stops when the window has no position to ask from', () => {
+    expect(decideAfterStalePage({ ...input, nextCursor: null })).toBe('stop')
+  })
+
+  it('offers to continue once the retries of one gesture reach the cap, so a storm of trims never loops unseen', () => {
+    expect(decideAfterStalePage({ ...input, iteration: 20 })).toBe('offer-continue')
+  })
+
+  it('stops, never offers, at the cap when there is no position to ask from', () => {
+    expect(decideAfterStalePage({ ...input, nextCursor: null, iteration: 20 })).toBe('stop')
   })
 })

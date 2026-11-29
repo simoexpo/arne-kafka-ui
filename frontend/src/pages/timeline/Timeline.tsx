@@ -5,22 +5,43 @@ import { MessageList } from '../../components/messages/MessageList'
 import type { MessageListHandle } from '../../components/messages/MessageList'
 import { Panel } from '../../components/Panel'
 import { describeError } from '../../api/errors'
-import { createFieldPathMemory } from '../../lib/fieldPaths'
-import { createMessageCounter } from '../../lib/timeline/messageCounter'
-import { isAwaitingFilterValue, isIncompleteFieldExpression, parseFilterQuery, refinesFilter, type FilterQueryApi } from '../../lib/filterQuery'
+import { afterReadingNextBatch, emptyFieldPathMemory } from '../../lib/fieldPaths'
+import { NOTHING_COUNTED, afterCounting, afterDroppedWhilePaused, countOf } from '../../lib/timeline/messageCounter'
+import { isBeingComposed, pageParamsUnder, parseFilterQuery } from '../../lib/filterQuery'
 import { proposalsFor } from '../../lib/filterProposals'
 import { formatWindowRange } from '../../lib/format'
-import { decodeCursor } from '../../lib/timelineCursor'
-import { createSlidingWindowStore, type InsertOutcome } from '../../lib/timelineStore'
+import {
+  edgesOf,
+  emptySlidingWindow,
+  insertLive,
+  insertPage,
+  narrowedTo as windowNarrowedTo,
+  rowsWithOverlay,
+  type InsertOutcome,
+} from '../../lib/timelineStore'
 import { useTimeDisplayMode } from '../../lib/timeDisplayMode'
-import { createLiveBuffer } from '../../lib/timeline/liveBuffer'
-import { planJump, type JumpTarget } from '../../lib/timeline/jumpPlan'
+import { afterReceiving, droppedCount, emptied, emptyLiveBuffer, narrowedTo } from '../../lib/timeline/liveBuffer'
+import { NO_INSPECTIONS, afterToggling, lastOneClosed, onlyOfLoadedRows, type Inspections } from '../../lib/timeline/inspections'
+import { planJump, planReread, type JumpTarget } from '../../lib/timeline/jumpPlan'
 import type { AnchorContext, PauseReason } from '../../lib/timeline/model'
-import { nextPause } from '../../lib/timeline/pauseMachine'
-import { decidePostPage } from '../../lib/timeline/postPage'
-import { rowKey } from '../../lib/timeline/rowKey'
-import { classifyScroll } from '../../lib/timeline/scrollZones'
+import { afterBatch, afterLanding, pageIssued, type PageInFlight } from '../../lib/timeline/pageInFlight'
+import { nextPause, type PauseInput } from '../../lib/timeline/pauseMachine'
+import { decideAfterStalePage, decidePostPage } from '../../lib/timeline/postPage'
+import { classifyScroll, reachesOlderLoadPoint } from '../../lib/timeline/scrollZones'
 import { stepSettling, type SettlingState } from '../../lib/timeline/settling'
+import {
+  EMPTY_WINDOW,
+  afterLiveMessagesDropped,
+  afterLoadingUnder,
+  afterPageLanded,
+  afterStalePageRejected,
+  afterTrim,
+  afterWindowDropped,
+  edgeReached,
+  holdsEveryMatchOf,
+  type WindowKnowledge,
+} from '../../lib/timeline/windowKnowledge'
+import { NOTHING_SCANNED, afterPageEnded, continueScanLabel, withPageInFlight } from '../../lib/timeline/scanTotals'
 import { useFallingEdge } from './useFallingEdge'
 import { ContinueScanButton } from './ContinueScanButton'
 import { FilterBar } from './FilterBar'
@@ -72,26 +93,27 @@ export function Timeline({
   windowCap?: number
   partitionIds?: number[]
 }) {
-  // The store is mutable (edge-map-tracking insert/rows), so it lives in a
-  // ref; `bump` forces a re-render whenever a store mutation changes what
-  // rows()/edges() would return. `Timeline` is remounted (via a key)
-  // whenever cluster/topic changes, so a fresh store per mount is correct —
-  // no reset-on-prop-change logic needed here.
-  const storeRef = useRef(createSlidingWindowStore(windowCap))
-  const messageCounterRef = useRef(createMessageCounter())
-  const insertLiveMessages = useCallback((messages: MessageOut[]) => {
-    messageCounterRef.current.add(messages)
-    return storeRef.current.insertLive(messages)
+  // The window lives in a ref because the tail and page callbacks need its
+  // latest value synchronously; `bump` re-renders when it is replaced.
+  // `Timeline` is remounted (via a key) whenever cluster/topic changes, so a
+  // fresh window per mount is correct.
+  const windowRef = useRef(emptySlidingWindow(windowCap))
+  const messageCountRef = useRef(NOTHING_COUNTED)
+  const insertLiveMessages = useCallback((messages: readonly MessageOut[]) => {
+    messageCountRef.current = afterCounting(messageCountRef.current, messages)
+    const inserted = insertLive(windowRef.current, messages)
+    windowRef.current = inserted.window
+    return inserted.outcome
   }, [])
   const [, bump] = useReducer((c: number) => c + 1, 0)
   // The store's edge cursor a given direction reads FROM next: 'back'
   // reads older rows, which live at the store's 'bottom' edge; 'forward'
   // reads newer rows, from the 'top' edge.
-  const edgeCursorFor = (d: Direction) => storeRef.current.edges()[d === 'back' ? 'bottom' : 'top']
+  const edgeCursorFor = (d: Direction) => edgesOf(windowRef.current)[d === 'back' ? 'bottom' : 'top']
 
   // `state.exhausted`/`state.loading`/`state.progress`/`state.error` are the
   // source of truth for the auto-continue effect below; pagination itself
-  // (loadOlder/loadNewer/continueScan) reads the store's own `edges()`
+  // (loadOlder/loadNewer/continueScan) reads the window's own `edgesOf`
   // exclusively — the just-landed page's own cursor reaches the store
   // directly via runPage's synchronous `onPageEnd` callback (see its
   // comment).
@@ -102,69 +124,22 @@ export function Timeline({
   // The live-tail predicate: starts as match-all, replaced immediately (no
   // debounce) whenever the debounced filter box settles — see applyFilter.
   const predicateRef = useRef(parseFilterQuery('').predicate)
-  // The currently active filter's server-side params (null = unfiltered).
-  // A page's cursor does NOT remember the filter it was scanned under (the
-  // backend's Cursor only encodes per-partition positions), so every
-  // subsequent page request — load-older/newer, a jump, or an
-  // auto-continued page — must resend it via withFilter for the filter to
-  // stay in effect until the user changes or clears it.
-  const activeFilterApiRef = useRef<FilterQueryApi | null>(null)
+  const windowKnowledgeRef = useRef<WindowKnowledge>(EMPTY_WINDOW)
   const anchorContextRef = useRef<AnchorContext>('default')
 
-  const pendingDirectionRef = useRef<Direction | null>(null)
-  // Each in-flight page's own rows, accumulated per-generation (cleared at
-  // the start of every runPage call, appended to as batches flush from
-  // useTimelinePage) so runPage's own synchronous `onPageEnd` callback below
-  // can commit the WHOLE page to the store in one `insertPage` call — the
-  // store's own contract (see its interface doc comment) takes one page's
-  // rows plus that SAME page's own start/continuation cursor pair; it isn't
-  // designed to be fed a page's rows piecemeal across several calls (an
-  // anchor bootstrap's opposite-side seed, in particular, needs the FULL
-  // page's row offsets, not just whatever happened to be in one batch).
-  const pageRowsRef = useRef<MessageOut[]>([])
-  // The cursor's decoded positions the in-flight page was ISSUED with (null
-  // for an anchor page — no request cursor exists at all). Set by runPage
-  // at issue time; consumed once, by runPage's own synchronous `onPageEnd`
-  // callback, as `insertPage`'s `startPositions` argument.
-  const pendingStartPositionsRef = useRef<Record<number, number> | null>(null)
-  // Only meaningful for a back-direction anchor bootstrap (see
-  // createSlidingWindowStore's `insertPage` doc comment for the
-  // anchor-awareness mechanism): whether THIS bootstrap, if it turns out
-  // to be one, should claim the window is attached to the tail. Every
-  // anchor call site below
-  // passes this explicitly (never relies on the store's own default, which
-  // exists only for that module's unit-test ergonomics).
-  const pendingAttachRef = useRef(false)
-  const matchedRef = useRef(false)
-  // Count of matches delivered by the CURRENT page only (reset at the start
-  // of every runPage call, incremented as batches flush) — used to detect a
-  // filtered page that stopped short of a full page (budget spent before
-  // `PAGE_LIMIT` matches were found). Deliberately independent of
-  // `state.progress.matches`: that field only updates when a `progress`
-  // event actually arrives, which a short/fast page need not send before
-  // `page_end`, whereas every delivered match always reaches this ref.
-  const pageMatchesRef = useRef(0)
+  // The page this component issued and has not yet decided what follows.
+  // Null once that is decided, or when the page was abandoned. Its rows are
+  // shown over the window as they arrive and enter it at once when it lands
+  // (see `insertPage`: an anchor page seeds the opposite edge from all its
+  // rows). Its match count is its own, not the progress event's: a short,
+  // fast page may end without ever sending one.
+  const pageInFlightRef = useRef<PageInFlight | null>(null)
   const iterationRef = useRef(0)
   const [continueDirection, setContinueDirection] = useState<Direction | null>(null)
-  // Running totals across an entire gesture: a user-issued page plus every
-  // auto-continued empty page that follows it. A single page's own
-  // `state.progress` resets to null at the start of each new page, so
-  // without this ref the progress row / cap affordance would misleadingly
-  // shrink back to a tiny number every time an empty page silently
-  // auto-continues, instead of showing a true running total. Only ever
-  // incremented with a PRIOR (already-ended) page's final numbers — see the
-  // page-end effect and the render-time formula below, which together keep
-  // this from double-counting the page currently in flight.
-  const gestureScannedRef = useRef(0)
-  const gestureMatchesRef = useRef(0)
-  // `budget` accumulates the SAME way as scanned/matches above — it is
-  // resent per-page (currently always the same configured value, but
-  // nothing here may assume that), so a multi-page gesture's own total
-  // ceiling is the SUM of every page's budget, not any single page's value.
-  // Comparing a cumulative numerator against a non-cumulative denominator
-  // would read as "scanned 10000 of 5000" after two continued pages, even
-  // though nothing was ever over-scanned.
-  const gestureBudgetRef = useRef(0)
+  // Only ever added to with a page that already ENDED: see the page-end
+  // effect and `withPageInFlight` at render, which together keep the page
+  // currently in flight from being counted twice.
+  const scanTotalsRef = useRef(NOTHING_SCANNED)
   // Whether a gesture (a user-issued page plus every
   // auto-continued empty page that follows it) is still running — as
   // opposed to `state.loading`, which is only true for the CURRENT page and
@@ -186,7 +161,7 @@ export function Timeline({
   // they now read forward from the target, same as 'beginning') land at the
   // start of their loaded window looking forward, so the bottom
   // (oldest-visible) edge — where the target itself sits — is what matters
-  // there. Tracked separately from pendingDirectionRef (which drives the
+  // there. Tracked separately from pageInFlightRef (which drives the
   // empty-page auto-continue) via its own `useFallingEdge` instance, since
   // the two concerns are independent and a jump's first page can itself be
   // an empty page that auto-continues further.
@@ -259,7 +234,7 @@ export function Timeline({
   // own SYNCHRONOUS `onPageEnd` callback (never a later `useEffect`), once
   // that page's own `insertPage` call has returned `outcome.attached: true`
   // — the store's own attachment truth (see that callback's comment on why
-  // never `edges().top === null`, which reads null for an unrelated reason
+  // never `edgesOf(window).top === null`, which reads null for an unrelated reason
   // too) — never optimistically ahead of it. This is what makes the sliding
   // store's `insertLive` throw-on-detached precondition provably unreachable
   // from this component's own call pattern (see the tail effect's
@@ -270,7 +245,7 @@ export function Timeline({
   // ever become true in the same synchronous update where the store's own
   // attachment was just confirmed. Every jump (including 'now') therefore
   // sets `attached` false immediately (matching the store's own immediate
-  // `clear()`) and lets this same confirmed-catch-up path bring it back to
+  // `emptySlidingWindow`) and lets this same confirmed-catch-up path bring it back to
   // true once the fresh anchor page actually lands — a live message arriving
   // in that gap simply buffers (safe), never throws.
   const [attached, setAttachedState] = useState(false)
@@ -284,27 +259,14 @@ export function Timeline({
   // `bump()`: the tail effect only runs once, on [cluster, topic], so state
   // would close over a stale value there.
   const pauseReasonRef = useRef<PauseReason>('none')
-  const liveBufferRef = useRef(createLiveBuffer(BUFFER_CAP))
-  const listMissesDroppedLiveMessagesRef = useRef(false)
+  const liveBufferRef = useRef(emptyLiveBuffer(BUFFER_CAP))
 
-  // Inspection pause + expansion identity ownership (fix:
-  // expansion state survives virtualization, owned by identity): Timeline is
-  // the single owner of which (partition, offset) identities are currently
-  // expanded — MessageRow is a controlled component with no local state of
-  // its own to lose when a virtualized row unmounts (scrolled out of the
-  // renderer's overscan, routine, not exotic — see MessageRow's own doc
-  // comment for the bug this replaced). A ref (not state), paired with
-  // `bump()` like `pauseReasonRef` above: the tail routing (useLiveTail's
-  // `inspectingRef` dep) reads it from inside a mount-once effect, which
-  // needs the CURRENT value at message-arrival time, not whatever it was at
-  // mount. Keys are built with the shared `rowKey` helper (lib/timeline/
-  // rowKey.ts) — the same one MessageList uses for the virtualizer's
-  // `getItemKey`, so the two never drift out of the same format.
-  const expandedKeysRef = useRef<Set<string>>(new Set())
-  // Derived boolean companion (expandedKeysRef.current.size > 0), kept in
-  // sync wherever the set changes: useLiveTail's `UseLiveTailDeps` wants a
-  // ready-made boolean ref, not a set one it would have to inspect itself.
-  const inspectingRef = useRef(false)
+  // The rows open for inspection, by identity: a virtualized row that
+  // unmounts has no state of its own to lose (see MessageRow's doc comment
+  // for the bug this replaced). A ref, paired with `bump()` like
+  // `pauseReasonRef` above: the tail routing reads it from inside a
+  // mount-once effect and needs its value as of each message's arrival.
+  const inspectionsRef = useRef<Inspections>(NO_INSPECTIONS)
   // Whether the viewport is CURRENTLY pinned at top, as of the last scroll
   // classification (handleScroll below) — closing the last inspection is a
   // click, not a scroll event, so it needs its own memory of "are we at the
@@ -313,53 +275,41 @@ export function Timeline({
   // its top (scrollTop 0) before any 'scroll' event has ever fired.
   const pinnedTopRef = useRef(true)
 
-  // `state.exhausted.back`/`.forward` (React state from useTimelinePage) is
-  // only refreshed by a NEW page landing in that direction — these two refs
-  // override a STALE exhausted flag when a trim (page or live insert) has
-  // touched that side since. Cleared the instant a fresh page for that
-  // direction lands; set the instant a trim touches that side. See
-  // `noteOutcome` below and its two call sites.
-  const bottomTrimmedSinceRef = useRef(false)
-  const topTrimmedSinceRef = useRef(false)
-
   const drainLiveBuffer = useCallback(() => {
-    const receivedWhilePaused = liveBufferRef.current.received
-    const drained = liveBufferRef.current.drain()
-    const droppedCount = receivedWhilePaused - drained.length
-    messageCounterRef.current.addDroppedWhilePaused(droppedCount)
-    if (droppedCount > 0) listMissesDroppedLiveMessagesRef.current = true
-    return drained
+    const buffer = liveBufferRef.current
+    const dropped = droppedCount(buffer)
+    liveBufferRef.current = emptied(buffer)
+    messageCountRef.current = afterDroppedWhilePaused(messageCountRef.current, dropped)
+    if (dropped > 0) windowKnowledgeRef.current = afterLiveMessagesDropped(windowKnowledgeRef.current)
+    return buffer.held
   }, [])
 
-  // A row trimmed off the window can never be closed by a click again: its
-  // inspection left open would pause live forever.
+  const pauseInput = useCallback(
+    (): PauseInput => ({
+      pauseReason: pauseReasonRef.current,
+      attached: attachedRef.current,
+      inspecting: inspectionsRef.current.size > 0,
+    }),
+    [],
+  )
+
   const closeInspectionsOfMissingRows = useCallback(() => {
-    const inspected = expandedKeysRef.current
-    if (inspected.size === 0) return { lastInspectionClosedAtTop: false }
-    const loadedKeys = new Set(storeRef.current.rows().map((r) => rowKey(r.partition, r.offset)))
-    for (const key of inspected) {
-      if (!loadedKeys.has(key)) inspected.delete(key)
-    }
-    inspectingRef.current = inspected.size > 0
-    return { lastInspectionClosedAtTop: inspected.size === 0 && pinnedTopRef.current }
+    const before = inspectionsRef.current
+    const stillOpen = onlyOfLoadedRows(before, windowRef.current.rows)
+    inspectionsRef.current = stillOpen
+    return { lastInspectionClosedAtTop: lastOneClosed(before, stillOpen) && pinnedTopRef.current }
   }, [])
 
   // The outcome is one mutation's own, never a cumulative total (see
   // InsertOutcome). A top trim means the window no longer includes the tail.
   const noteOutcome = useCallback(
     (outcome: InsertOutcome) => {
-      if (outcome.trimmedTop > 0) {
-        topTrimmedSinceRef.current = true
-        if (attachedRef.current) setAttached(false)
-      }
-      if (outcome.trimmedBottom > 0) bottomTrimmedSinceRef.current = true
+      windowKnowledgeRef.current = afterTrim(windowKnowledgeRef.current, outcome)
+      if (outcome.trimmedTop > 0 && attachedRef.current) setAttached(false)
 
       const trimmed = outcome.trimmedTop > 0 || outcome.trimmedBottom > 0
       if (trimmed && closeInspectionsOfMissingRows().lastInspectionClosedAtTop) {
-        const decision = nextPause(
-          { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: false },
-          'lastInspectionClosed',
-        )
+        const decision = nextPause(pauseInput(), 'lastInspectionClosed')
         if (decision.flush) {
           // Not flushBuffer: it depends on noteOutcome, so neither could be
           // declared before the other.
@@ -369,7 +319,7 @@ export function Timeline({
         pauseReasonRef.current = decision.pause
       }
     },
-    [setAttached, closeInspectionsOfMissingRows, insertLiveMessages, drainLiveBuffer],
+    [setAttached, closeInspectionsOfMissingRows, insertLiveMessages, drainLiveBuffer, pauseInput],
   )
 
   const flushBuffer = useCallback(() => {
@@ -380,104 +330,48 @@ export function Timeline({
   }, [noteOutcome, insertLiveMessages, drainLiveBuffer])
 
   const resumeLiveAfterLastInspection = useCallback(() => {
-    const decision = nextPause(
-      { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: false },
-      'lastInspectionClosed',
-    )
+    const decision = nextPause(pauseInput(), 'lastInspectionClosed')
     if (decision.flush) flushBuffer()
     pauseReasonRef.current = decision.pause
-  }, [flushBuffer])
+  }, [flushBuffer, pauseInput])
 
-  // Fix: expansion state survives virtualization, owned by identity —
-  // MessageList reports every row's own click through this one callback,
-  // identified by (partition, offset) (never a bare open/close bool:
-  // Timeline needs to know WHICH row, both to toggle its OWN membership in
-  // `expandedKeysRef` and — via `noteOutcome` above — to prune it later if
-  // it's ever trimmed off the window). Closing the LAST open inspection
-  // while pinned at top resumes live automatically, mirroring auto-pause's
-  // own top-pin resume rule — the decision itself lives in pauseMachine
-  // ('lastInspectionClosed'); every other transition (opening any row,
-  // closing one that isn't the last, or closing the last while NOT pinned
-  // at top — "auto rules take over") just updates the set.
+  // Closing the last open inspection while pinned at top resumes live, like
+  // scrolling back to the top does; the decision itself is pauseMachine's
+  // ('lastInspectionClosed'). Any other toggle only changes the set.
   const handleToggleExpand = useCallback(
     (partition: number, offset: number) => {
-      const key = rowKey(partition, offset)
-      const keys = expandedKeysRef.current
-      if (keys.has(key)) keys.delete(key)
-      else keys.add(key)
-      inspectingRef.current = keys.size > 0
-      if (keys.size > 0 || !pinnedTopRef.current) {
-        bump()
-        return
-      }
-      resumeLiveAfterLastInspection()
+      inspectionsRef.current = afterToggling(inspectionsRef.current, partition, offset)
+      if (inspectionsRef.current.size === 0 && pinnedTopRef.current) resumeLiveAfterLastInspection()
       bump()
     },
     [resumeLiveAfterLastInspection],
   )
 
-  // Resends the currently active filter's server-side params (a no-op when
-  // unfiltered) onto any page request — see activeFilterApiRef. Moved above
-  // `runPage`: `runPage`'s own `onPageEnd` callback now
-  // needs it directly, to re-issue a rejected-stale page with the filter
-  // still attached — and a `useCallback`'s dependency array is evaluated
-  // immediately, so it can only ever list something already declared by
-  // this point in the render.
-  const withFilter = useCallback((params: TimelinePageParams): TimelinePageParams => {
-    const api = activeFilterApiRef.current
-    if (!api) return params
-    return {
-      ...params,
-      filter: api.filter,
-      q: api.q,
-      ...(api.path !== undefined ? { path: api.path } : {}),
-      ...(api.op !== undefined ? { op: api.op } : {}),
-    }
-  }, [])
+  const underLoadedFilter = useCallback(
+    (params: TimelinePageParams) => pageParamsUnder(windowKnowledgeRef.current.loadedUnder, params),
+    [],
+  )
 
   const runPage = useCallback(
     (
       direction: Direction,
       params: TimelinePageParams,
-      // resetIteration: restarts the auto-continue cap counter (every fresh
-      // page request needs this — a load-older scroll, a jump, or the
-      // continue-scan button all get a new run at the cap). resetGesture:
-      // zeroes the running scanned/matches totals; defaults to
-      // resetIteration's value, EXCEPT continueScan explicitly passes
-      // `false` — clicking "continue" resumes the SAME gesture the cap
-      // interrupted, so the totals the user already saw must keep growing,
-      // never snap back to 0. Every other resetIteration:true call site
-      // (mount, applyFilter, loadOlder/loadNewer, jumps) is a genuinely NEW
-      // gesture and resets both together. `attach`: see pendingAttachRef's
-      // own comment — required (not optional) so every call site states its
-      // intent explicitly.
       opts: { resetIteration: boolean; resetGesture?: boolean; attach: boolean },
     ) => {
       setGestureRunning(true)
       if (opts.resetIteration) iterationRef.current = 0
       if (opts.resetGesture ?? opts.resetIteration) {
-        gestureScannedRef.current = 0
-        gestureMatchesRef.current = 0
-        gestureBudgetRef.current = 0
+        scanTotalsRef.current = NOTHING_SCANNED
       }
-      matchedRef.current = false
-      pageMatchesRef.current = 0
-      pendingDirectionRef.current = direction
-      // Each page request records its own start (task 3): a cursor page
-      // decodes the positions it was issued with; an anchor page (no
-      // request cursor at all) has none — exactly `insertPage`'s own
-      // `startPositions` contract.
-      pendingStartPositionsRef.current = params.cursor !== undefined ? decodeCursor(params.cursor) : null
-      pendingAttachRef.current = opts.attach
-      pageRowsRef.current = []
+      pageInFlightRef.current = pageIssued(direction, params.cursor, opts.attach)
       setContinueDirection(null)
       loadPage(
         params,
         (msgs: MessageOut[]) => {
-          matchedRef.current = true
-          pageMatchesRef.current += msgs.length
+          const page = pageInFlightRef.current
+          if (page === null) return
           // Scroll anchoring, per BATCH: a forward scan's overlay (see
-          // pendingAnchorRef's own comment, and the previewWithOverlay merge
+          // pendingAnchorRef's own comment, and the rowsWithOverlay merge
           // below) prepends each new batch above whatever the reader is
           // currently looking at, exactly like the final commit does —
           // without this, an intermediate overlay update would silently
@@ -495,7 +389,7 @@ export function Timeline({
           // (summing to the same total adjustment as anchoring once to the
           // original pre-scan top row would have, just incrementally).
           if (direction === 'forward') {
-            const beforeRows = storeRef.current.previewWithOverlay(pageRowsRef.current)
+            const beforeRows = rowsWithOverlay(windowRef.current, page.rowsNotYetInTheWindow)
             if (beforeRows.length > 0) {
               const priorTop = listRef.current?.rowOffsetAt(0) ?? null
               if (priorTop !== null) {
@@ -503,10 +397,9 @@ export function Timeline({
               }
             }
           }
-          pageRowsRef.current.push(...msgs)
-          messageCounterRef.current.add(msgs)
-          // No store COMMIT here (unlike an old per-batch
-          // `store.insert` design): a page's rows are committed to the store
+          pageInFlightRef.current = afterBatch(page, msgs)
+          messageCountRef.current = afterCounting(messageCountRef.current, msgs)
+          // No store COMMIT here: a page's rows are committed to the store
           // ATOMICALLY, once, by `onPageEnd` below via `insertPage` — the
           // store's own contract takes the full page's rows plus a single
           // start/continuation cursor pair, not a per-batch trickle (an
@@ -516,9 +409,9 @@ export function Timeline({
           // Matches must still STREAM to the reader as
           // they arrive (product charter: "stream results"), even though
           // the store commit itself waits for page-end — `bump()` here
-          // re-renders with `pageRowsRef.current` now longer, and the
+          // re-renders with the page in flight now holding more rows, and the
           // render-time `rows` below merges it over the committed store
-          // via `previewWithOverlay` (display-only, no store mutation).
+          // via `rowsWithOverlay` (display-only, no store mutation).
           bump()
         },
         // Fires SYNCHRONOUSLY with `page_end` (see useTimelinePage's own doc
@@ -526,20 +419,22 @@ export function Timeline({
         // `state.loading`, leaves ref-based DOM handles — e.g. the scroll
         // viewport reposition below — reading the store from BEFORE this
         // page's rows landed, for exactly one render. Committing here
-        // instead means `storeRef.current.rows()` already reflects this
+        // instead means `windowRef.current.rows` already reflects this
         // page by the time ANY effect for this commit runs.) `exhausted`
         // itself isn't needed here — per the empty-page contract `cursor`
         // is null exactly when `exhausted` is true, and `insertPage` only
         // ever wants the cursor.
         (cursor) => {
-          const rows = pageRowsRef.current
-          pageRowsRef.current = []
+          const page = pageInFlightRef.current
+          if (page === null) return
+          const rows = page.rowsNotYetInTheWindow
+          pageInFlightRef.current = afterLanding(page)
           // Scroll anchoring is captured per-BATCH (see the `onMatches`
           // callback above, which always runs, via
           // `flush()`, before this callback does) — there is deliberately
           // no separate capture here: `flush()`'s own trailing call already
           // set `pendingAnchorRef` for this exact commit, and capturing
-          // again here (against the now-about-to-be-cleared `pageRowsRef`)
+          // again here (against rows about to leave the page in flight)
           // would just re-derive the SAME "before" state a second time —
           // or, worse, the WRONG one, since the row this batch's own
           // capture chained from may no longer be at index 0 by the time
@@ -563,16 +458,18 @@ export function Timeline({
           // way.
           let backAnchor: { partition: number; offset: number; priorTop: number } | null = null
           if (direction === 'back') {
-            const committed = storeRef.current.rows()
+            const committed = windowRef.current.rows
             const lastIndex = committed.length - 1
             const priorTop = lastIndex >= 0 ? listRef.current?.rowOffsetAt(lastIndex) ?? null : null
             if (priorTop !== null) {
               backAnchor = { partition: committed[lastIndex].partition, offset: committed[lastIndex].offset, priorTop }
             }
           }
-          const outcome = storeRef.current.insertPage(rows, direction, pendingStartPositionsRef.current, cursor, {
-            attach: pendingAttachRef.current,
+          const inserted = insertPage(windowRef.current, rows, direction, page.startPositions, cursor, {
+            attach: page.attachesIfAnchor,
           })
+          windowRef.current = inserted.window
+          const outcome = inserted.outcome
           // A CONCURRENT trim (typically a live insert)
           // can advance the same-side edge map PAST what this now-landing
           // page assumed when it was issued — the store detects this and
@@ -590,29 +487,22 @@ export function Timeline({
             // fires, so that even a skipped retry (no fresh cursor to
             // offer) can't leave that stale `true` unguarded: it would
             // otherwise show a false "beginning of topic" caption or wrongly
-            // gate further pagination. bottomTrimmedSinceRef/
-            // topTrimmedSinceRef (see their own comment) are exactly the
-            // existing mechanism for discounting a stale exhausted flag —
-            // no need for a separate one.
-            if (direction === 'back') bottomTrimmedSinceRef.current = true
-            else topTrimmedSinceRef.current = true
-            const freshCursor = edgeCursorFor(direction)
-            // Charter ("no zombie scans"): a retry consumes
-            // an iteration-cap slot just like an empty-page auto-continue
-            // does — a pathological storm of concurrent trims invalidating
-            // one retry after another must eventually land on the SAME
-            // continue-scan affordance, never loop silently forever.
-            // `resetIteration` stays `false` (this is a continuation of the
-            // SAME gesture, not a new one) but the counter itself still
-            // advances.
-            if (freshCursor !== null && iterationRef.current < ITERATION_CAP) {
+            // gate further pagination.
+            windowKnowledgeRef.current = afterStalePageRejected(windowKnowledgeRef.current, direction)
+            // `resetIteration` stays false: the retry continues the same
+            // gesture, and still spends one of its iterations.
+            const retry = decideAfterStalePage({
+              nextCursor: edgeCursorFor(direction),
+              iteration: iterationRef.current,
+              iterationCap: ITERATION_CAP,
+            })
+            if (retry === 'offer-continue') setContinueDirection(direction)
+            else if (retry !== 'stop') {
               iterationRef.current += 1
-              runPage(direction, withFilter({ direction, limit: PAGE_LIMIT, cursor: freshCursor }), {
+              runPage(direction, underLoadedFilter({ direction, limit: PAGE_LIMIT, cursor: retry.cursor }), {
                 resetIteration: false,
                 attach: false,
               })
-            } else if (freshCursor !== null) {
-              setContinueDirection(direction)
             }
             return
           }
@@ -622,44 +512,26 @@ export function Timeline({
           // nothing (delta would be exactly 0 anyway) and the viewport must
           // be left strictly alone.
           if (backAnchor !== null && outcome.trimmedTop > 0) pendingAnchorRef.current = backAnchor
-          // Gates on `outcome.attached` (the store's real attachment truth), never on `edges().top === null` —
+          // Gates on `outcome.attached` (the store's real attachment truth), never on `edgesOf(window).top === null` —
           // that reads null for an unrelated reason too (an incomplete top map, e.g. a zero-row anchor page),
           // which would wrongly call insertLive on a still-detached store (see its own throw precondition).
           if (!attachedRef.current && outcome.attached) {
             setAttached(true)
-            const decision = nextPause(
-              { pauseReason: pauseReasonRef.current, attached: false, inspecting: inspectingRef.current },
-              'reattached',
-            )
+            const decision = nextPause(pauseInput(), 'reattached')
             if (decision.flush) flushBuffer()
             pauseReasonRef.current = decision.pause
           }
           bump()
-          // Direction-based staleness refresh (see bottomTrimmedSinceRef/
-          // topTrimmedSinceRef's own comment): a fresh page landing for this
-          // direction re-earns that side's exhausted truth. Placed after
-          // `noteOutcome` so a same-page trim on the OPPOSITE side (the only
-          // side a 'back'/'forward' page can ever trim — see enforceCap) is
-          // never immediately un-set by this line.
-          if (direction === 'back') bottomTrimmedSinceRef.current = false
-          else topTrimmedSinceRef.current = false
+          // A fresh page landing for this direction re-earns that side's
+          // exhausted truth. Placed after `noteOutcome` so a same-page trim
+          // on the OPPOSITE side (the only side a 'back'/'forward' page can
+          // ever trim — see enforceCap) is never immediately un-set by this
+          // line.
+          windowKnowledgeRef.current = afterPageLanded(windowKnowledgeRef.current, direction)
         },
       )
     },
-    [loadPage, noteOutcome, flushBuffer, setAttached, withFilter],
-  )
-
-  // The anchor a fresh (non-cursor) page request starts from, given the
-  // current anchor context — see anchorContextRef. Deliberately simple:
-  // 'beginning' is the only context that re-reads forward/beginning; every
-  // other context (default, or a settled-past offset/timestamp jump)
-  // re-reads back/latest, same as no jump at all — unchanged from v1.3.
-  const baseAnchorParams = useCallback(
-    (): TimelinePageParams =>
-      anchorContextRef.current === 'beginning'
-        ? { direction: 'forward', limit: PAGE_LIMIT, anchor: 'beginning' }
-        : { direction: 'back', limit: PAGE_LIMIT, anchor: 'latest' },
-    [],
+    [loadPage, noteOutcome, flushBuffer, setAttached, underLoadedFilter, pauseInput],
   )
 
   // Drops the loaded window wholesale: store, pending scroll anchor, jump
@@ -671,23 +543,16 @@ export function Timeline({
   // offset jump sets one; every other caller passes null).
   const resetWindow = useCallback(
     (nextJumpTarget: { partition: number; offset: number } | null) => {
-      storeRef.current.clear()
-      messageCounterRef.current.restart([])
+      windowRef.current = emptySlidingWindow(windowRef.current.cap)
+      messageCountRef.current = NOTHING_COUNTED
       pendingAnchorRef.current = null
       setJumpTarget(nextJumpTarget)
-      liveBufferRef.current.clear()
-      listMissesDroppedLiveMessagesRef.current = false
-      bottomTrimmedSinceRef.current = false
-      topTrimmedSinceRef.current = false
-      // The whole window is gone — any open inspection is gone with it
-      // (its row no longer exists in `rows()`, and its `onToggle` no longer
-      // exists to ever close it). Left in place, `inspectingRef` would stay
-      // true forever: useLiveTail's merge gate (`!inspectingRef.current`)
-      // would never clear, and the header would keep claiming "paused while
-      // inspecting" about a row that can't be found or closed — a permanent
-      // phantom pause. Mirrors noteOutcome's identical pruning for a trim.
-      expandedKeysRef.current.clear()
-      inspectingRef.current = false
+      liveBufferRef.current = emptied(liveBufferRef.current)
+      windowKnowledgeRef.current = afterWindowDropped(windowKnowledgeRef.current)
+      // The whole window is gone, and any open inspection with it: left
+      // open, a row that can no longer be found or closed would pause live
+      // forever. Mirrors what a trim does through noteOutcome.
+      inspectionsRef.current = NO_INSPECTIONS
       reset()
       setAttached(false)
     },
@@ -696,26 +561,20 @@ export function Timeline({
 
   const rereadWindow = useCallback(() => {
     resetWindow(null)
-    const base = baseAnchorParams()
-    // A re-read from anything other than 'beginning' collapses to the
-    // 'default' context: refiltering after an offset/timestamp jump reads
-    // from latest, not from the old jump target.
-    if (anchorContextRef.current !== 'beginning') anchorContextRef.current = 'default'
-    const attach = anchorContextRef.current !== 'beginning'
-    runPage(base.direction, withFilter(base), { resetIteration: true, attach })
-  }, [resetWindow, runPage, baseAnchorParams, withFilter])
+    const plan = planReread(anchorContextRef.current, PAGE_LIMIT)
+    runPage(plan.params.direction, underLoadedFilter(plan.params), { resetIteration: true, attach: plan.attach })
+  }, [resetWindow, runPage, underLoadedFilter])
 
   const scanBelowLoadedWindow = useCallback(() => {
-    const beginningReached = exhaustedRef.current.back && !bottomTrimmedSinceRef.current
-    const cursor = storeRef.current.edges().bottom
+    const beginningReached = edgeReached(windowKnowledgeRef.current, 'back', exhaustedRef.current)
+    const cursor = edgesOf(windowRef.current).bottom
     if (beginningReached || cursor === null) return false
-    runPage('back', withFilter({ direction: 'back', limit: PAGE_LIMIT, cursor }), { resetIteration: true, attach: false })
+    runPage('back', underLoadedFilter({ direction: 'back', limit: PAGE_LIMIT, cursor }), { resetIteration: true, attach: false })
     return true
-  }, [runPage, withFilter])
+  }, [runPage, underLoadedFilter])
 
   const abandonInFlightPage = useCallback(() => {
-    pendingDirectionRef.current = null
-    pageRowsRef.current = []
+    pageInFlightRef.current = null
     cancel()
   }, [cancel])
 
@@ -724,11 +583,11 @@ export function Timeline({
       abandonInFlightPage()
       pendingAnchorRef.current = null
       setJumpTarget(null)
-      storeRef.current.retain(predicate)
-      messageCounterRef.current.restart(storeRef.current.rows())
-      liveBufferRef.current.retain(predicate)
+      windowRef.current = windowNarrowedTo(windowRef.current, predicate)
+      messageCountRef.current = countOf(windowRef.current.rows)
+      liveBufferRef.current = narrowedTo(liveBufferRef.current, predicate)
       if (closeInspectionsOfMissingRows().lastInspectionClosedAtTop) resumeLiveAfterLastInspection()
-      const pageStillFull = storeRef.current.rows().length >= PAGE_LIMIT
+      const pageStillFull = windowRef.current.rows.length >= PAGE_LIMIT
       if (pageStillFull || !scanBelowLoadedWindow()) {
         setGestureRunning(false)
         setContinueDirection(null)
@@ -738,26 +597,18 @@ export function Timeline({
   )
 
   // The loaded window answers a new filter by itself when it holds every
-  // match of that filter for the range it covers: it was loaded unfiltered,
-  // or under a filter the new one only refines. Any other filter change
+  // match of that filter for the range it covers. Any other filter change
   // needs rows the window never held, so it is read again.
-  // Only a window attached to the tail is narrowed: nothing newer is left
-  // unread above it, so scanning below it reaches every other match. A
-  // detached window can narrow to an empty list with matches above it that
-  // only a scroll could load, and an empty list cannot scroll.
   const applyFilter = useCallback(
     (text: string) => {
       const parsed = parseFilterQuery(text)
-      const loadedUnder = activeFilterApiRef.current
-      const liveMessagesWereDropped = liveBufferRef.current.overflowed || listMissesDroppedLiveMessagesRef.current
-      const loadedWindowHoldsEveryMatch =
-        parsed.api !== null &&
-        attachedRef.current &&
-        !liveMessagesWereDropped &&
-        storeRef.current.edges().bottom !== null &&
-        (loadedUnder === null || refinesFilter(loadedUnder, parsed.api))
+      const loadedWindowHoldsEveryMatch = holdsEveryMatchOf(windowKnowledgeRef.current, parsed.api, {
+        attachedToNewest: attachedRef.current,
+        olderPositionKnown: edgesOf(windowRef.current).bottom !== null,
+        liveBufferOverflowed: liveBufferRef.current.overflowed,
+      })
       predicateRef.current = parsed.predicate
-      activeFilterApiRef.current = parsed.api
+      windowKnowledgeRef.current = afterLoadingUnder(windowKnowledgeRef.current, parsed.api)
       if (loadedWindowHoldsEveryMatch) narrowLoadedWindow(parsed.predicate)
       else rereadWindow()
       bump()
@@ -775,12 +626,9 @@ export function Timeline({
   const [proposalsOpen, setProposalsOpen] = useState(false)
   useEffect(() => {
     if (filterText === appliedFilterRef.current) return
-    // Open suggestions hold any text, plain text too: searching it would
-    // narrow the window before the reader picks the field they were
-    // looking for (owner ruling 2026-11-24). Enter or leaving the box
-    // closes them, and the text is then searched as typed.
-    const composing = proposalsOpen || isIncompleteFieldExpression(filterText) || isAwaitingFilterValue(filterText)
-    if (composing) return
+    // Enter or leaving the box closes the suggestions, and the text is then
+    // searched as typed.
+    if (isBeingComposed(filterText, { suggestionsOpen: proposalsOpen })) return
     const id = setTimeout(() => {
       filterDebounceIdRef.current = null
       appliedFilterRef.current = filterText
@@ -796,29 +644,30 @@ export function Timeline({
 
   // Initial page: latest 100, on mount only.
   useEffect(() => {
-    runPage('back', withFilter({ direction: 'back', limit: PAGE_LIMIT, anchor: 'latest' }), {
+    runPage('back', underLoadedFilter({ direction: 'back', limit: PAGE_LIMIT, anchor: 'latest' }), {
       resetIteration: true,
       attach: true,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Fires on state.loading's true->false edge for a page we issued (pendingDirectionRef). The store commit
+  // Fires on state.loading's true->false edge for a page we issued (pageInFlightRef). The store commit
   // itself already happened synchronously in runPage's onPageEnd (see its own comment) — this effect, a render
   // later, only decides whether to auto-continue, offer a continue affordance, or stop.
   const autoContinueFallingEdge = useFallingEdge(state.loading)
   useEffect(() => {
     if (!autoContinueFallingEdge) return
-    const direction = pendingDirectionRef.current
-    if (direction === null) return
-    pendingDirectionRef.current = null
+    const page = pageInFlightRef.current
+    if (page === null) return
+    pageInFlightRef.current = null
+    const direction = page.direction
 
     const decision = decidePostPage({
       error: state.error !== null,
       exhausted: state.exhausted[direction],
-      matched: matchedRef.current,
-      filterActive: activeFilterApiRef.current !== null,
-      pageMatches: pageMatchesRef.current,
+      matched: page.matches > 0,
+      filterActive: windowKnowledgeRef.current.loadedUnder !== null,
+      pageMatches: page.matches,
       pageLimit: PAGE_LIMIT,
       nextCursor: edgeCursorFor(direction),
       iteration: iterationRef.current,
@@ -826,18 +675,13 @@ export function Timeline({
     })
 
     if (decision === 'error-drop-overlay') {
-      // Nothing landed for this page — onPageEnd never ran — so drop its uncommitted overlay too.
-      if (pageRowsRef.current.length > 0) {
-        pageRowsRef.current = []
-        bump()
-      }
+      // The failed page was let go above, and its rows shown over the
+      // window with it: the render this state change asks for drops them.
       setGestureRunning(false)
       return
     }
     if (!state.exhausted[direction]) {
-      gestureScannedRef.current += state.progress?.scanned ?? 0
-      gestureMatchesRef.current += state.progress?.matches ?? 0
-      gestureBudgetRef.current += state.progress?.budget ?? 0
+      scanTotalsRef.current = afterPageEnded(scanTotalsRef.current, state.progress)
     }
     if (decision === 'stop') {
       setGestureRunning(false)
@@ -849,7 +693,7 @@ export function Timeline({
       return
     }
     iterationRef.current += 1
-    runPage(direction, withFilter({ direction, limit: PAGE_LIMIT, cursor: decision.cursor }), {
+    runPage(direction, underLoadedFilter({ direction, limit: PAGE_LIMIT, cursor: decision.cursor }), {
       resetIteration: false,
       attach: false,
     })
@@ -885,10 +729,10 @@ export function Timeline({
   // offset now and before — robust to a trim that ALSO happened below it
   // in the same commit (unlike a total-height delta, which that trim would
   // corrupt). Searches the SAME view the render actually used: the overlay
-  // (`previewWithOverlay`) if a page is still mid-flight (another batch of
+  // (`rowsWithOverlay`) if a page is still mid-flight (another batch of
   // the SAME page still pending, or a DIFFERENT page already started before
-  // this render committed — either way `pageRowsRef` is non-empty), or the
-  // plain committed `rows()` once a commit has actually run and cleared it.
+  // this render committed — either way the page in flight holds rows), or the
+  // plain committed `rows` once a commit has actually run and cleared it.
   // No dependency array — deliberately runs after every render (the
   // ref-guard, cleared immediately, makes any render without a pending
   // anchor a no-op).
@@ -896,8 +740,7 @@ export function Timeline({
     const anchor = pendingAnchorRef.current
     if (!anchor) return
     pendingAnchorRef.current = null
-    const currentRows =
-      pageRowsRef.current.length > 0 ? storeRef.current.previewWithOverlay(pageRowsRef.current) : storeRef.current.rows()
+    const currentRows = rowsWithOverlay(windowRef.current, pageInFlightRef.current?.rowsNotYetInTheWindow ?? [])
     const newIndex = currentRows.findIndex((r) => r.partition === anchor.partition && r.offset === anchor.offset)
     if (newIndex === -1) return // the junction row itself is gone — nothing sane to anchor to (shouldn't happen; see the comment on why a forward insert can't trim its own top)
     const newTop = listRef.current?.rowOffsetAt(newIndex) ?? null
@@ -911,12 +754,14 @@ export function Timeline({
   // `insertLive`'s throw precondition is structurally unreachable from this call site (see Timeline.test.tsx's "a
   // live message arriving between a jump-to-now click and its page landing buffers instead of throwing").
   const handleLiveInsert = useCallback((m: MessageOut) => noteOutcome(insertLiveMessages([m])), [noteOutcome, insertLiveMessages])
-  const handleLiveBuffer = useCallback((m: MessageOut) => liveBufferRef.current.push(m), [])
+  const handleLiveBuffer = useCallback((m: MessageOut) => {
+    liveBufferRef.current = afterReceiving(liveBufferRef.current, m)
+  }, [])
   const { alive: live, error: tailError } = useLiveTail(cluster, topic, {
     predicateRef,
     attachedRef,
     pauseReasonRef,
-    inspectingRef,
+    inspectionsRef,
     onLiveInsert: handleLiveInsert,
     onBuffer: handleLiveBuffer,
     onChange: bump,
@@ -924,36 +769,33 @@ export function Timeline({
 
   // Display the committed store rows merged with whatever
   // the CURRENT in-flight page has accumulated so far (a display-only
-  // overlay — see `previewWithOverlay`'s own doc comment). The fast path
+  // overlay — see `rowsWithOverlay`'s own doc comment). The fast path
   // (no accumulated rows: nothing in flight, or an in-flight page that
   // just hasn't matched anything yet) skips the merge entirely.
-  const rows = pageRowsRef.current.length > 0 ? storeRef.current.previewWithOverlay(pageRowsRef.current) : storeRef.current.rows()
+  const rows = rowsWithOverlay(windowRef.current, pageInFlightRef.current?.rowsNotYetInTheWindow ?? [])
 
   // Field paths belong to the topic, not to the rows on screen: a search that
   // empties the window must not take away the fields it was typed to find.
-  const fieldPathMemoryRef = useRef(createFieldPathMemory())
-  const loadedRows = storeRef.current.rows()
+  const fieldPathMemoryRef = useRef(emptyFieldPathMemory())
+  const loadedRows = windowRef.current.rows
   useEffect(() => {
     let nextBatch: ReturnType<typeof setTimeout> | null = null
     const readBatch = () => {
-      const memory = fieldPathMemoryRef.current
-      const pathsBefore = memory.sortedPaths()
-      const rowsLeft = memory.readNextBatch(loadedRows)
+      const before = fieldPathMemoryRef.current
+      const { memory, rowsLeft } = afterReadingNextBatch(before, loadedRows)
+      fieldPathMemoryRef.current = memory
       nextBatch = rowsLeft ? setTimeout(readBatch, 0) : null
-      if (memory.sortedPaths() !== pathsBefore) bump()
+      if (memory.sorted !== before.sorted) bump()
     }
     readBatch()
     return () => {
       if (nextBatch !== null) clearTimeout(nextBatch)
     }
   }, [loadedRows])
-  const filterProposals = useCallback((text: string) => proposalsFor(text, fieldPathMemoryRef.current.sortedPaths()), [])
+  const filterProposals = useCallback((text: string) => proposalsFor(text, fieldPathMemoryRef.current.sorted), [])
 
   const handlePillClick = () => {
-    const decision = nextPause(
-      { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: inspectingRef.current },
-      'pillClick',
-    )
+    const decision = nextPause(pauseInput(), 'pillClick')
     if (decision.jumpToNow) {
       handleJump({ kind: 'now' })
       return
@@ -965,10 +807,7 @@ export function Timeline({
   }
 
   const handlePlayPauseToggle = () => {
-    const decision = nextPause(
-      { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: inspectingRef.current },
-      'toggleClick',
-    )
+    const decision = nextPause(pauseInput(), 'toggleClick')
     if (decision.jumpToNow) {
       handleJump({ kind: 'now' })
       return
@@ -979,7 +818,7 @@ export function Timeline({
   }
 
   // resetWindow drops buffered live messages outright (they belong to the OLD viewport, never flushed); `attached`
-  // is set false immediately here (matching the store's own clear()) and only re-confirmed true by the page-end
+  // is set false immediately here (matching the emptied window) and only re-confirmed true by the page-end
   // effect once the fresh anchor page actually lands — see `attached`'s own comment for why never optimistically.
   //
   // Every OTHER pause transition in this component routes through
@@ -1001,12 +840,9 @@ export function Timeline({
     }
     pendingScrollEdgeRef.current = plan.scrollEdge
     anchorContextRef.current = plan.anchorContext
-    const decision = nextPause(
-      { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: inspectingRef.current, intent: plan.pauseIntent },
-      'jump',
-    )
+    const decision = nextPause({ ...pauseInput(), intent: plan.pauseIntent }, 'jump')
     pauseReasonRef.current = decision.pause
-    runPage(plan.params.direction, withFilter(plan.params), { resetIteration: true, attach: plan.attach })
+    runPage(plan.params.direction, underLoadedFilter(plan.params), { resetIteration: true, attach: plan.attach })
     bump()
   }
 
@@ -1014,16 +850,16 @@ export function Timeline({
   // buttons). Both read the store's OWN minted edge cursor directly
   // — no drop-flag/reposition machinery needed anymore, since every trim
   // leaves behind a real, followable cursor by construction (the whole
-  // point of the sliding-window redesign). `bottomTrimmedSinceRef`/
-  // `topTrimmedSinceRef` only override a STALE exhausted flag (see their own
-  // comment) — the underlying edge cursor itself is always current.
+  // point of the sliding-window redesign). `edgeReached` only discounts a
+  // STALE exhausted flag — the underlying edge cursor itself is always
+  // current.
   const loadOlder = () => {
-    if (state.exhausted.back && !bottomTrimmedSinceRef.current) return
-    const cursor = storeRef.current.edges().bottom
+    if (edgeReached(windowKnowledgeRef.current, 'back', state.exhausted)) return
+    const cursor = edgesOf(windowRef.current).bottom
     if (cursor === null) return
-    runPage('back', withFilter({ direction: 'back', limit: PAGE_LIMIT, cursor }), { resetIteration: true, attach: false })
+    runPage('back', underLoadedFilter({ direction: 'back', limit: PAGE_LIMIT, cursor }), { resetIteration: true, attach: false })
   }
-  // `edges().top === null` here means nothing more to load; `state.exhausted
+  // `edgesOf(window).top === null` here means nothing more to load; `state.exhausted
   // .forward` already covers that case above. No fallback is needed because
   // every jump ('beginning', 'offset', 'timestamp') is a FORWARD-anchored
   // bootstrap, so the top map is always authoritatively seeded. Reintroduce a
@@ -1031,10 +867,10 @@ export function Timeline({
   // `direction: 'forward'` when the top edge is null but forward is not
   // exhausted.
   const loadNewer = () => {
-    if (state.exhausted.forward && !topTrimmedSinceRef.current) return
-    const cursor = storeRef.current.edges().top
+    if (edgeReached(windowKnowledgeRef.current, 'forward', state.exhausted)) return
+    const cursor = edgesOf(windowRef.current).top
     if (cursor === null) return
-    runPage('forward', withFilter({ direction: 'forward', limit: PAGE_LIMIT, cursor }), { resetIteration: true, attach: false })
+    runPage('forward', underLoadedFilter({ direction: 'forward', limit: PAGE_LIMIT, cursor }), { resetIteration: true, attach: false })
   }
 
   // Wired directly onto MessageList's real scroll element (scroll events
@@ -1078,17 +914,15 @@ export function Timeline({
       }
       return
     }
-    const { pinnedTop, nearBottom, approachingBottom } = classifyScroll({ scrollTop, scrollHeight, clientHeight })
+    const zones = classifyScroll({ scrollTop, scrollHeight, clientHeight })
+    const { pinnedTop, nearBottom } = zones
     // Inspection pause: closing the LAST inspection is a
     // click, not a scroll event — handleToggleExpand (and noteOutcome's own
     // eviction pruning) consult this to know whether the viewport happens to
     // be pinned at top right now.
     pinnedTopRef.current = pinnedTop
     if (pinnedTop) {
-      const decision = nextPause(
-        { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: inspectingRef.current },
-        'scrollPinnedTop',
-      )
+      const decision = nextPause(pauseInput(), 'scrollPinnedTop')
       // `flush` is acted on unconditionally, same discipline as
       // `handleToggleExpand` — never folded into the `pause`-changed check
       // below. Today `scrollPinnedTop`'s table only ever pairs `flush: true`
@@ -1106,10 +940,7 @@ export function Timeline({
         else loadNewer()
       }
     } else {
-      const decision = nextPause(
-        { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: inspectingRef.current },
-        'scrollAwayFromTop',
-      )
+      const decision = nextPause(pauseInput(), 'scrollAwayFromTop')
       if (decision.pause !== pauseReasonRef.current) {
         pauseReasonRef.current = decision.pause
         bump()
@@ -1120,7 +951,7 @@ export function Timeline({
         // Continuing a stopped scan is deliberate broker work: it still
         // waits for the reader to actually reach the edge.
         if (nearBottom) continueScan()
-      } else if (activeFilterApiRef.current === null ? approachingBottom : nearBottom) {
+      } else if (reachesOlderLoadPoint(zones, { filterActive: windowKnowledgeRef.current.loadedUnder !== null })) {
         loadOlder()
       }
     }
@@ -1128,8 +959,8 @@ export function Timeline({
 
   // Cancels the in-flight filtered page (leaving already-loaded — i.e.
   // COMMITTED — rows intact) without letting the empty-page auto-continue
-  // effect immediately relaunch another page: clearing pendingDirectionRef
-  // BEFORE cancel() makes that effect's "direction === null" guard bail out
+  // effect immediately relaunch another page: clearing pageInFlightRef
+  // BEFORE cancel() makes that effect's "page === null" guard bail out
   // on the loading:true -> false edge cancel() itself triggers.
   //
   // Also drops this page's uncommitted display overlay —
@@ -1141,7 +972,6 @@ export function Timeline({
   const handleCancelScan = () => {
     abandonInFlightPage()
     setGestureRunning(false)
-    bump()
   }
 
   const continueScan = () => {
@@ -1150,7 +980,7 @@ export function Timeline({
     if (cursor === null) return
     // resetGesture: false — continuing past the cap is the SAME gesture,
     // not a new one; only the cap counter itself restarts.
-    runPage(continueDirection, withFilter({ direction: continueDirection, limit: PAGE_LIMIT, cursor }), {
+    runPage(continueDirection, underLoadedFilter({ direction: continueDirection, limit: PAGE_LIMIT, cursor }), {
       resetIteration: true,
       resetGesture: false,
       attach: false,
@@ -1158,38 +988,13 @@ export function Timeline({
   }
 
   const paused = pauseReasonRef.current !== 'none'
-  const filterActive = activeFilterApiRef.current !== null
-  // The current page's own progress is only added while it's actually in
-  // flight — once a page ends (whether it looped again or hit the cap), its
-  // final numbers have already been folded into the gesture refs above, so
-  // adding it again here would double-count it.
-  const progressScanned = gestureScannedRef.current + (state.loading ? (state.progress?.scanned ?? 0) : 0)
-  const progressMatches = gestureMatchesRef.current + (state.loading ? (state.progress?.matches ?? 0) : 0)
-  // Charter: "real progress — known total up front". `budget` is resent
-  // per-page (currently always the backend's fixed configured ceiling —
-  // see `state.limits.timeline_scan_budget` — but nothing here assumes
-  // that), so a multi-page gesture's own budget is the SUM of every page's
-  // budget, exactly like scanned/matches above — comparing a cumulative
-  // numerator to a single page's denominator would read as "scanned 10000
-  // of 5000" after two continued pages. The current/in-flight page's own
-  // budget is only added while it's actually loading (mirrors
-  // progressScanned/progressMatches above); once a page ends, its final
-  // budget has already been folded into gestureBudgetRef, so adding it
-  // again here would double-count it.
-  // Stays `null` (never "of 0") until at least one budget value has actually
-  // been observed for this gesture — a page can end without ever emitting a
-  // `progress` event (e.g. exhausted on its very first batch), and showing a
-  // fabricated zero ceiling would be worse than showing none.
-  const currentPageBudget = state.loading ? (state.progress?.budget ?? null) : null
-  const knownBudget =
-    gestureBudgetRef.current > 0 || currentPageBudget !== null
-      ? gestureBudgetRef.current + (currentPageBudget ?? 0)
-      : null
-  const continueScanLabel = filterActive
-    ? knownBudget === null
-      ? `scanned ${progressScanned} records · ${progressMatches} matches — continue`
-      : `scanned ${progressScanned} of ${knownBudget} records · ${progressMatches} matches — continue`
-    : 'scanned far, nothing found here — continue'
+  const filterActive = windowKnowledgeRef.current.loadedUnder !== null
+  const {
+    scanned: progressScanned,
+    matches: progressMatches,
+    budget: knownBudget,
+  } = withPageInFlight(scanTotalsRef.current, state.loading ? state.progress : null)
+  const continueLabel = continueScanLabel({ filterActive, scanned: progressScanned, matches: progressMatches, budget: knownBudget })
 
   // Gates on the GESTURE (a user-issued page plus every auto-continued empty page that follows it), not on
   // any single page's own `state.loading` — an auto-continued page flips `state.loading` false then true again at
@@ -1210,13 +1015,13 @@ export function Timeline({
         rangeLabel={
           rows.length === 0 ? 'no messages loaded' : formatWindowRange(rows.at(-1)!.timestamp_ms, rows[0].timestamp_ms, timeDisplayMode)
         }
-        messageCount={messageCounterRef.current.count()}
+        messageCount={messageCountRef.current.total}
         bufferCount={liveBufferRef.current.received}
         bufferCapped={liveBufferRef.current.overflowed}
         attached={attached}
         tailAlive={live}
         paused={paused}
-        inspecting={inspectingRef.current}
+        inspecting={inspectionsRef.current.size > 0}
         newestTsMs={rows[0]?.timestamp_ms ?? null}
         onPillClick={handlePillClick}
         onPlayPauseClick={handlePlayPauseToggle}
@@ -1248,7 +1053,7 @@ export function Timeline({
           })()}
         </p>
       )}
-      {continueDirection === 'forward' && <ContinueScanButton label={continueScanLabel} onClick={continueScan} />}
+      {continueDirection === 'forward' && <ContinueScanButton label={continueLabel} onClick={continueScan} />}
       <Panel
         className="flex min-h-0 flex-1 flex-col overflow-hidden"
         error={state.error}
@@ -1261,21 +1066,21 @@ export function Timeline({
           cluster={cluster}
           onScroll={handleScroll}
           jumpTarget={jumpTarget}
-          expandedKeys={expandedKeysRef.current}
+          expandedKeys={inspectionsRef.current}
           onToggleExpand={handleToggleExpand}
         />
       </Panel>
       {continueDirection === 'back' ? (
-        <ContinueScanButton label={continueScanLabel} onClick={continueScan} />
+        <ContinueScanButton label={continueLabel} onClick={continueScan} />
       ) : (
         // Captions: "beginning of topic" only when the
         // bottom edge is genuinely the topic start — exhausted AND not
-        // stale (see bottomTrimmedSinceRef's own comment: a live/forward
+        // stale (see `edgeReached`: a live/forward
         // trim after a genuine exhausted:true response can slide the
         // window's actual bottom edge past the true start again, even
         // though `state.exhausted.back` itself hasn't been refreshed by a
         // new page yet).
-        state.exhausted.back && !bottomTrimmedSinceRef.current && (
+        edgeReached(windowKnowledgeRef.current, 'back', state.exhausted) && (
           <p className="py-2 text-center text-xs text-zinc-400">— beginning of topic —</p>
         )
       )}

@@ -1,4 +1,4 @@
-import type { CmpOpWire, TimelineFilterKind } from '../api/sse'
+import type { CmpOpWire, TimelineFilterKind, TimelinePageParams } from '../api/sse'
 import type { MessageOut } from '../api/types'
 
 export interface FilterQueryApi {
@@ -405,4 +405,24 @@ export function isAwaitingFilterValue(text: string): boolean {
   const { api } = parseFilterQuery(text)
   const isKeyOrValueExpression = api !== null && api.filter !== 'contains'
   return isKeyOrValueExpression && api.q.trim() === ''
+}
+
+// Open suggestions hold any text, plain text too: searching it would narrow
+// the window before the reader picks the field they were looking for (owner
+// ruling 2026-11-24, replacing "plain text is never held" of 2026-11-20).
+export function isBeingComposed(text: string, { suggestionsOpen }: { suggestionsOpen: boolean }): boolean {
+  return suggestionsOpen || isIncompleteFieldExpression(text) || isAwaitingFilterValue(text)
+}
+
+// A cursor remembers positions, not the filter it was scanned under, so
+// every page request carries the filter again.
+export function pageParamsUnder(filter: FilterQueryApi | null, params: TimelinePageParams): TimelinePageParams {
+  if (filter === null) return params
+  return {
+    ...params,
+    filter: filter.filter,
+    q: filter.q,
+    ...(filter.path !== undefined ? { path: filter.path } : {}),
+    ...(filter.op !== undefined ? { op: filter.op } : {}),
+  }
 }

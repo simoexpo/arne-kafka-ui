@@ -41,7 +41,7 @@ function deps(overrides: Partial<UseLiveTailDeps> = {}): UseLiveTailDeps {
     predicateRef: { current: () => true },
     attachedRef: { current: true },
     pauseReasonRef: { current: 'none' as PauseReason },
-    inspectingRef: { current: false },
+    inspectionsRef: { current: new Set<string>() },
     onLiveInsert: vi.fn(),
     onBuffer: vi.fn(),
     onChange: vi.fn(),
@@ -114,7 +114,7 @@ describe('useLiveTail', () => {
   // "merge live" case (attached, unpaused).
   it('a matching message buffers instead of merging while inspecting, even attached and unpaused', () => {
     const handles = mockTail()
-    const d = deps({ attachedRef: { current: true }, pauseReasonRef: { current: 'none' }, inspectingRef: { current: true } })
+    const d = deps({ attachedRef: { current: true }, pauseReasonRef: { current: 'none' }, inspectionsRef: { current: new Set(['0:1']) } })
     renderHook(() => useLiveTail('prod', 'orders', d))
     const m = mk(1)
     act(() => handles[0].handlers.onMessage(m))

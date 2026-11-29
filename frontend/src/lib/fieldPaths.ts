@@ -56,25 +56,41 @@ export function rememberFieldPaths(
 
 export const MAX_ROWS_READ_PER_BATCH = 200
 
-export function createFieldPathMemory(cap = MAX_REMEMBERED_FIELD_PATHS) {
-  const pathsByRow = new WeakMap<MessageOut, readonly string[]>()
-  let oldestFirst: string[] = []
-  let sorted: readonly string[] = []
+export type FieldPathMemory = {
+  readonly cap: number
+  readonly pathsByReadRow: ReadonlyMap<MessageOut, readonly string[]>
+  readonly oldestFirst: readonly string[]
+  readonly sorted: readonly string[]
+}
+
+export function emptyFieldPathMemory(cap = MAX_REMEMBERED_FIELD_PATHS): FieldPathMemory {
+  return { cap, pathsByReadRow: new Map(), oldestFirst: [], sorted: [] }
+}
+
+// `sorted` keeps its identity while the paths stay the same, so a reader
+// can tell a change by comparing it with the one it had.
+export function afterReadingNextBatch(
+  memory: FieldPathMemory,
+  loadedRows: readonly MessageOut[],
+): { memory: FieldPathMemory; rowsLeft: boolean } {
+  const loaded = new Set(loadedRows)
+  const unreadRows = loadedRows.filter((row) => !memory.pathsByReadRow.has(row))
+  const batch = unreadRows.slice(0, MAX_ROWS_READ_PER_BATCH)
+  const readAndStillLoaded = [...memory.pathsByReadRow].filter(([row]) => loaded.has(row))
+  const nothingToForget = readAndStillLoaded.length === memory.pathsByReadRow.size
+  if (batch.length === 0 && nothingToForget) return { memory, rowsLeft: false }
+
+  const pathsByReadRow = new Map(readAndStillLoaded)
+  for (const row of batch) pathsByReadRow.set(row, extractFieldPaths([row]))
+  if (batch.length === 0) return { memory: { ...memory, pathsByReadRow }, rowsLeft: false }
+
+  const pathsOf = (rows: readonly MessageOut[]) => rows.flatMap((row) => pathsByReadRow.get(row) ?? [])
+  let oldestFirst = rememberFieldPaths(memory.oldestFirst, pathsOf(batch), Infinity)
+  if (oldestFirst.length > memory.cap) oldestFirst = rememberFieldPaths(oldestFirst, pathsOf(loadedRows), memory.cap)
+  const nextSorted = [...oldestFirst].sort()
+  const pathsChanged = nextSorted.length !== memory.sorted.length || nextSorted.some((path, i) => path !== memory.sorted[i])
   return {
-    sortedPaths: () => sorted,
-    readNextBatch(loadedRows: readonly MessageOut[]): boolean {
-      const unreadRows = loadedRows.filter((row) => !pathsByRow.has(row))
-      const batch = unreadRows.slice(0, MAX_ROWS_READ_PER_BATCH)
-      if (batch.length === 0) return false
-      for (const row of batch) pathsByRow.set(row, extractFieldPaths([row]))
-      const pathsOf = (rows: readonly MessageOut[]) => rows.flatMap((row) => pathsByRow.get(row) ?? [])
-      let remembered = rememberFieldPaths(oldestFirst, pathsOf(batch), Infinity)
-      if (remembered.length > cap) remembered = rememberFieldPaths(remembered, pathsOf(loadedRows), cap)
-      oldestFirst = remembered
-      const nextSorted = [...oldestFirst].sort()
-      const pathsChanged = nextSorted.length !== sorted.length || nextSorted.some((path, i) => path !== sorted[i])
-      if (pathsChanged) sorted = nextSorted
-      return unreadRows.length > batch.length
-    },
+    memory: { cap: memory.cap, pathsByReadRow, oldestFirst, sorted: pathsChanged ? nextSorted : memory.sorted },
+    rowsLeft: unreadRows.length > batch.length,
   }
 }

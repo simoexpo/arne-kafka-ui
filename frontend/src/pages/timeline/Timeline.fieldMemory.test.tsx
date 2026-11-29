@@ -17,15 +17,9 @@ vi.mock('../../lib/fieldPaths', async (importOriginal) => {
   const original = await importOriginal<typeof fieldPaths>()
   return {
     ...original,
-    createFieldPathMemory: () => {
-      const memory = original.createFieldPathMemory()
-      return {
-        ...memory,
-        readNextBatch(loadedRows: readonly MessageOut[]) {
-          listsRead.push(loadedRows)
-          return memory.readNextBatch(loadedRows)
-        },
-      }
+    afterReadingNextBatch(memory: fieldPaths.FieldPathMemory, loadedRows: readonly MessageOut[]) {
+      listsRead.push(loadedRows)
+      return original.afterReadingNextBatch(memory, loadedRows)
     },
   }
 })

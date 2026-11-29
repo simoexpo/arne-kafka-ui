@@ -484,6 +484,40 @@ describe('Timeline filter box', () => {
     expect(btn).toHaveTextContent('scanned 5000 of 5000 records · 2 matches — continue')
   })
 
+  it('a filtered page that comes back full offers nothing to continue: scrolling loads the next one', async () => {
+    mockTail()
+    await mountAndSettleInitial()
+
+    typeFilter('value:v')
+    await settle()
+    const idx = FakeEventSource.instances.length - 1
+    for (let offset = 200; offset > 100; offset--) await emit(idx, 'match', mk(offset))
+    await emit(idx, 'page_end', { cursor: cur({ 0: 101 }), exhausted: false })
+
+    expect(screen.queryByTestId('continue-scan')).not.toBeInTheDocument()
+  })
+
+  it('a filtered list asks for older messages only once the reader is at the bottom, not while approaching it', async () => {
+    mockTail()
+    await mountAndSettleInitial()
+    typeFilter('value:v')
+    await settle()
+    const idx = FakeEventSource.instances.length - 1
+    for (let offset = 200; offset > 100; offset--) await emit(idx, 'match', mk(offset))
+    await emit(idx, 'page_end', { cursor: cur({ 0: 101 }), exhausted: false })
+    const before = FakeEventSource.instances.length
+    const restoreScrollHeight = stubScrollHeight(4000)
+    const restoreClientHeight = stubClientHeight(600)
+
+    fireEvent.scroll(screen.getByTestId('timeline-scroll'), { target: { scrollTop: 2600 } })
+    expect(FakeEventSource.instances).toHaveLength(before)
+
+    fireEvent.scroll(screen.getByTestId('timeline-scroll'), { target: { scrollTop: 3390 } })
+    expect(FakeEventSource.instances).toHaveLength(before + 1)
+    restoreScrollHeight()
+    restoreClientHeight()
+  })
+
   // Task 3 (supersedes the v1.4-era "reposition by timestamp" regression
   // test): the sliding-window store's own bottom map always advances to a
   // real, exact, followable cursor when a trim happens — there is no
@@ -551,6 +585,28 @@ describe('Timeline filter box', () => {
     // ceiling, which reads as having blown the known budget by 2x).
     const btn = screen.getByTestId('continue-scan')
     expect(btn).toHaveTextContent('scanned 10000 of 10000 records · 2 matches — continue')
+  })
+
+  it('a different filter starts its scan totals from zero', async () => {
+    mockTail()
+    await mountAndSettleInitial()
+    typeFilter('value:needle')
+    await settle()
+    const firstScan = FakeEventSource.instances.length - 1
+    await emit(firstScan, 'match', mk(1))
+    await emit(firstScan, 'progress', { scanned: 5000, matches: 1, budget: 5000 })
+    await emit(firstScan, 'page_end', { cursor: cur({ 0: 1 }), exhausted: false })
+    expect(screen.getByTestId('continue-scan')).toHaveTextContent('scanned 5000 of 5000 records · 1 matches — continue')
+
+    typeFilter('value:other')
+    await settle()
+    const secondScan = FakeEventSource.instances.length - 1
+    await emit(secondScan, 'match', mk(2))
+    await emit(secondScan, 'match', mk(3))
+    await emit(secondScan, 'progress', { scanned: 5000, matches: 2, budget: 5000 })
+    await emit(secondScan, 'page_end', { cursor: cur({ 0: 2 }), exhausted: false })
+
+    expect(screen.getByTestId('continue-scan')).toHaveTextContent('scanned 5000 of 5000 records · 2 matches — continue')
   })
 
   it('clearing the filter (×) reloads unfiltered', async () => {
@@ -731,10 +787,10 @@ describe('Timeline filter box', () => {
 
   // H1: `resetWindow` (both call sites — a jump, tested in Timeline.test.tsx,
   // and a filter change, here) used to drop the store but never touch
-  // `expandedKeysRef`/`inspectingRef`. The expanded row is gone from
+  // `inspectionsRef`. The expanded row is gone from
   // `rows()` for good after the filter reload, yet its key stayed
   // "expanded" forever with nothing left able to close it — live would
-  // never merge again (useLiveTail gates on `!inspectingRef`).
+  // never merge again (useLiveTail gates on open inspections).
   it('a filter change while inspecting clears the inspection so live resumes normally (H1)', async () => {
     const tail = mockTail()
     render(<Timeline cluster="prod" topic="orders" />)

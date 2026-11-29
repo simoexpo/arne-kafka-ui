@@ -1,50 +1,37 @@
 import type { MessageOut } from '../../api/types'
 
-export interface LiveBuffer {
-  push(m: MessageOut): void
-  /** Returns the buffered messages and resets received/overflowed. */
-  drain(): MessageOut[]
-  /** Discards buffered messages and resets received/overflowed. */
-  clear(): void
-  retain(keep: (m: MessageOut) => boolean): void
+export type LiveBuffer = {
+  readonly cap: number
+  readonly held: readonly MessageOut[]
   readonly received: number
   readonly overflowed: boolean
 }
 
-export function createLiveBuffer(cap: number): LiveBuffer {
-  let items: MessageOut[] = []
-  let received = 0
-  let overflowed = false
+export function emptyLiveBuffer(cap: number): LiveBuffer {
+  return { cap, held: [], received: 0, overflowed: false }
+}
+
+export function afterReceiving(buffer: LiveBuffer, message: MessageOut): LiveBuffer {
+  const held = [...buffer.held, message]
+  const overCap = held.length > buffer.cap
   return {
-    push(m) {
-      items.push(m)
-      received += 1
-      if (items.length > cap) {
-        items.shift()
-        overflowed = true
-      }
-    },
-    drain() {
-      const drained = items
-      items = []
-      received = 0
-      overflowed = false
-      return drained
-    },
-    clear() {
-      items = []
-      received = 0
-      overflowed = false
-    },
-    retain(keep) {
-      items = items.filter(keep)
-      received = items.length
-    },
-    get received() {
-      return received
-    },
-    get overflowed() {
-      return overflowed
-    },
+    cap: buffer.cap,
+    held: overCap ? held.slice(1) : held,
+    received: buffer.received + 1,
+    overflowed: buffer.overflowed || overCap,
   }
+}
+
+export function droppedCount(buffer: LiveBuffer): number {
+  return buffer.received - buffer.held.length
+}
+
+export function emptied(buffer: LiveBuffer): LiveBuffer {
+  return emptyLiveBuffer(buffer.cap)
+}
+
+// The overflow flag survives: the messages were lost before the narrowing.
+export function narrowedTo(buffer: LiveBuffer, keep: (message: MessageOut) => boolean): LiveBuffer {
+  const held = buffer.held.filter(keep)
+  return { ...buffer, held, received: held.length }
 }

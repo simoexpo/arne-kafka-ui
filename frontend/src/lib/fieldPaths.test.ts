@@ -1,6 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import type { MessageOut } from '../api/types'
-import { createFieldPathMemory, extractFieldPaths, rememberFieldPaths } from './fieldPaths'
+import { afterReadingNextBatch, emptyFieldPathMemory, extractFieldPaths, rememberFieldPaths } from './fieldPaths'
+
+function createFieldPathMemory(cap?: number) {
+  let memory = emptyFieldPathMemory(cap)
+  return {
+    sortedPaths: () => memory.sorted,
+    readNextBatch(loadedRows: readonly MessageOut[]) {
+      const read = afterReadingNextBatch(memory, loadedRows)
+      memory = read.memory
+      return read.rowsLeft
+    },
+  }
+}
 
 const row = (text: string, encoding: 'json' | 'utf8' | 'decode_error' = 'json'): MessageOut => ({
   partition: 0, offset: 0, timestamp_ms: 1, key: null, headers: [],
@@ -170,5 +182,32 @@ describe('createFieldPathMemory', () => {
 
     expect(rowsLeft).toBe(false)
     expect(memory.sortedPaths()).toEqual(['common', 'replacement'])
+  })
+})
+
+describe('field path memory as a value', () => {
+  it('reading returns a new memory and leaves the one it was given untouched', () => {
+    const before = emptyFieldPathMemory()
+
+    const { memory: after } = afterReadingNextBatch(before, [row('{"a":1}')])
+
+    expect(before.sorted).toEqual([])
+    expect(after.sorted).toEqual(['a'])
+  })
+
+  it('returns the very same memory when there is nothing new to read', () => {
+    const list = [row('{"a":1}')]
+    const { memory } = afterReadingNextBatch(emptyFieldPathMemory(), list)
+
+    expect(afterReadingNextBatch(memory, list).memory).toBe(memory)
+  })
+
+  it('forgets which rows it read once they are no longer loaded, keeping their paths', () => {
+    const { memory } = afterReadingNextBatch(emptyFieldPathMemory(), [row('{"a":1}'), row('{"b":1}')])
+
+    const { memory: afterTheListWasReplaced } = afterReadingNextBatch(memory, [row('{"c":1}')])
+
+    expect(afterTheListWasReplaced.pathsByReadRow.size).toBe(1)
+    expect(afterTheListWasReplaced.sorted).toEqual(['a', 'b', 'c'])
   })
 })

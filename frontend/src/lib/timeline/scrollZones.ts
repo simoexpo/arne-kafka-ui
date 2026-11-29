@@ -32,3 +32,7 @@ export function classifyScroll({ scrollTop, scrollHeight, clientHeight }: Scroll
     approachingBottom: remaining < Math.max(2 * clientHeight, BOTTOM_PIN_THRESHOLD),
   }
 }
+
+export function reachesOlderLoadPoint(zones: ScrollZones, { filterActive }: { filterActive: boolean }): boolean {
+  return filterActive ? zones.nearBottom : zones.approachingBottom
+}

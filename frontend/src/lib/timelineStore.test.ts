@@ -1,5 +1,34 @@
 import { describe, expect, it } from 'vitest'
-import { createSlidingWindowStore } from './timelineStore'
+import { edgesOf, emptySlidingWindow, insertLive, insertPage, narrowedTo, rowsWithOverlay, type SlidingWindow } from './timelineStore'
+
+type AfterTheWindow<F> = F extends (window: SlidingWindow, ...rest: infer Rest) => unknown ? Rest : never
+
+function createSlidingWindowStore(cap?: number) {
+  let window = emptySlidingWindow(cap)
+  return {
+    insertPage(...args: AfterTheWindow<typeof insertPage>) {
+      const inserted = insertPage(window, ...args)
+      window = inserted.window
+      return inserted.outcome
+    },
+    insertLive(...args: AfterTheWindow<typeof insertLive>) {
+      const inserted = insertLive(window, ...args)
+      window = inserted.window
+      return inserted.outcome
+    },
+    rows: () => window.rows,
+    previewWithOverlay: (...args: AfterTheWindow<typeof rowsWithOverlay>) => rowsWithOverlay(window, ...args),
+    edges: () => edgesOf(window),
+    isAttached: () => window.attached,
+    retain(...args: AfterTheWindow<typeof narrowedTo>) {
+      window = narrowedTo(window, ...args)
+    },
+    clear() {
+      window = emptySlidingWindow(window.cap)
+    },
+    totalCount: () => [...window.rowsByPartition.values()].reduce((count, held) => count + held.length, 0),
+  }
+}
 import { decodeCursor, encodeCursor } from './timelineCursor'
 import type { MessageOut } from '../api/types'
 
@@ -1210,5 +1239,64 @@ describe('createSlidingWindowStore: retain', () => {
 
     expect(store.isAttached()).toBe(false)
     expect(decodeCursor(store.edges().top!)).toEqual({ 0: 11, 1: 5 })
+  })
+})
+
+describe('the sliding window as a value', () => {
+  it('inserting a page returns a new window and leaves the one it was given untouched', () => {
+    const before = emptySlidingWindow()
+
+    const { window: after } = insertPage(before, [mk(0, 1, 100), mk(0, 2, 200)], 'back', null, encodeCursor({ 0: 1 }))
+
+    expect(before).toEqual(emptySlidingWindow())
+    expect(after.rows.map((row) => row.offset)).toEqual([2, 1])
+  })
+
+  it('live rows and narrowing leave the window they were given untouched', () => {
+    const { window: loaded } = insertPage(emptySlidingWindow(), [mk(0, 1, 100), mk(0, 2, 200)], 'back', null, encodeCursor({ 0: 1 }))
+    const offsetsBefore = loaded.rows.map((row) => row.offset)
+
+    insertLive(loaded, [mk(0, 3, 300)])
+    narrowedTo(loaded, (row) => row.offset === 1)
+
+    expect(loaded.rows.map((row) => row.offset)).toEqual(offsetsBefore)
+    expect(loaded.rowsByPartition.get(0)!.map((row) => row.offset)).toEqual([1, 2])
+  })
+
+  it('shares with the window it was given the partitions it did not write to', () => {
+    const { window: loaded } = insertPage(emptySlidingWindow(), [mk(0, 1, 100), mk(1, 7, 150)], 'back', null, encodeCursor({ 0: 1, 1: 7 }))
+
+    const { window: afterLive } = insertLive(loaded, [mk(0, 2, 200)])
+    const narrowed = narrowedTo(loaded, (row) => row.partition === 1 || row.offset > 1)
+
+    expect(afterLive.rowsByPartition.get(1)).toBe(loaded.rowsByPartition.get(1))
+    expect(narrowed.rowsByPartition.get(1)).toBe(loaded.rowsByPartition.get(1))
+  })
+
+  it('a trim that empties a partition leaves the window it was given holding that partition', () => {
+    const { window: loaded } = insertPage(emptySlidingWindow(2), [mk(0, 1, 100), mk(1, 7, 150)], 'back', null, encodeCursor({ 0: 1, 1: 7 }))
+
+    const { window: afterLive } = insertLive(loaded, [mk(1, 8, 300), mk(0, 2, 400)])
+
+    expect(afterLive.rows.map(key)).toEqual(['0:2', '1:8'])
+    expect(loaded.rows.map(key)).toEqual(['1:7', '0:1'])
+    expect(loaded.rowsByPartition.get(0)!.map((row) => row.offset)).toEqual([1])
+  })
+
+  it('keeps the very same rows list when a page brings no new row', () => {
+    const { window: loaded } = insertPage(emptySlidingWindow(), [mk(0, 1, 100)], 'back', null, encodeCursor({ 0: 1 }))
+
+    const { window: afterAnEmptyPage } = insertPage(loaded, [], 'back', { 0: 1 }, encodeCursor({ 0: 0 }))
+
+    expect(afterAnEmptyPage.rows).toBe(loaded.rows)
+  })
+
+  it('a rejected stale page hands back a window equal to the one it was given', () => {
+    const { window: loaded } = insertPage(emptySlidingWindow(), [mk(0, 5, 500)], 'back', null, encodeCursor({ 0: 5 }))
+
+    const { window: afterRejection, outcome } = insertPage(loaded, [mk(0, 9, 900)], 'back', { 0: 2 }, encodeCursor({ 0: 1 }))
+
+    expect(outcome.rejectedStale).toBe(true)
+    expect(afterRejection).toEqual(loaded)
   })
 })

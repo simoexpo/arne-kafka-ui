@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { classifyScroll } from './scrollZones'
+import { classifyScroll, reachesOlderLoadPoint } from './scrollZones'
 
 describe('classifyScroll', () => {
   it('pinnedTop is true right at the top', () => {
@@ -59,5 +59,26 @@ describe('classifyScroll', () => {
 
   it('approachingBottom is false while more than two viewports remain', () => {
     expect(classifyScroll({ scrollTop: 350, scrollHeight: 1600, clientHeight: 300 }).approachingBottom).toBe(false)
+  })
+})
+
+describe('reachesOlderLoadPoint', () => {
+  const approaching = { pinnedTop: false, nearBottom: false, approachingBottom: true }
+  const atTheBottom = { pinnedTop: false, nearBottom: true, approachingBottom: true }
+
+  it('an unfiltered list loads ahead, while the reader is still approaching the bottom', () => {
+    expect(reachesOlderLoadPoint(approaching, { filterActive: false })).toBe(true)
+  })
+
+  it('a filtered list waits for the reader to reach the bottom itself', () => {
+    expect(reachesOlderLoadPoint(approaching, { filterActive: true })).toBe(false)
+    expect(reachesOlderLoadPoint(atTheBottom, { filterActive: true })).toBe(true)
+  })
+
+  it('no list loads while the reader is far from the bottom', () => {
+    const far = { pinnedTop: true, nearBottom: false, approachingBottom: false }
+
+    expect(reachesOlderLoadPoint(far, { filterActive: false })).toBe(false)
+    expect(reachesOlderLoadPoint(far, { filterActive: true })).toBe(false)
   })
 })

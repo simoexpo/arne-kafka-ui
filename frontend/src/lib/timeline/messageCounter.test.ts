@@ -1,79 +1,51 @@
 import { describe, expect, it } from 'vitest'
-import { createMessageCounter } from './messageCounter'
+import { NOTHING_COUNTED, afterCounting, afterDroppedWhilePaused, countOf } from './messageCounter'
 
 const at = (partition: number, offset: number) => ({ partition, offset })
 
-describe('createMessageCounter', () => {
+describe('message count', () => {
   it('starts at zero', () => {
-    const counter = createMessageCounter()
-
-    expect(counter.count()).toBe(0)
+    expect(NOTHING_COUNTED.total).toBe(0)
   })
 
-  it('counts a message received twice only once', () => {
-    const counter = createMessageCounter()
-    counter.add([at(0, 5)])
-
-    counter.add([at(0, 5)])
-
-    expect(counter.count()).toBe(1)
+  it('counts each message once', () => {
+    expect(countOf([at(0, 5), at(0, 6), at(1, 9)]).total).toBe(3)
   })
 
-  it('counts messages older and newer than the ones already counted', () => {
-    const counter = createMessageCounter()
-    counter.add([at(0, 5), at(0, 6)])
+  it('does not count again a message inside the stretch already counted for its partition', () => {
+    const counted = countOf([at(0, 5), at(0, 6), at(0, 7)])
 
-    counter.add([at(0, 4), at(0, 7)])
-
-    expect(counter.count()).toBe(4)
+    expect(afterCounting(counted, [at(0, 6), at(0, 5)]).total).toBe(3)
   })
 
-  it('takes a message between two counted ones as already counted', () => {
-    const counter = createMessageCounter()
-    counter.add([at(0, 5), at(0, 9)])
+  it('counts messages below and above the stretch already counted', () => {
+    const counted = countOf([at(0, 5), at(0, 6)])
 
-    counter.add([at(0, 7)])
-
-    expect(counter.count()).toBe(2)
+    expect(afterCounting(counted, [at(0, 4), at(0, 7)]).total).toBe(4)
   })
 
-  it('keeps each partition apart', () => {
-    const counter = createMessageCounter()
-    counter.add([at(0, 5)])
+  it('counts each partition on its own', () => {
+    const counted = countOf([at(0, 5)])
 
-    counter.add([at(1, 5)])
-
-    expect(counter.count()).toBe(2)
+    expect(afterCounting(counted, [at(1, 5)]).total).toBe(2)
   })
 
-  it('restarting forgets what was counted and counts the given messages', () => {
-    const counter = createMessageCounter()
-    counter.add([at(0, 5), at(0, 6), at(0, 7)])
-
-    counter.restart([at(0, 6)])
-    counter.add([at(0, 5)])
-
-    expect(counter.count()).toBe(2)
-  })
-
-  it('counts messages dropped from a full pause buffer, which have no offset to remember', () => {
-    const counter = createMessageCounter()
-    counter.add([at(0, 1)])
-
-    counter.addDroppedWhilePaused(3)
-    counter.add([at(0, 5)])
-
-    expect(counter.count()).toBe(5)
+  it('adds the messages dropped while paused', () => {
+    expect(afterDroppedWhilePaused(countOf([at(0, 5)]), 40).total).toBe(41)
   })
 
   it('a dropped message loaded later is not counted again', () => {
-    const counter = createMessageCounter()
-    counter.add([at(0, 1)])
-    counter.addDroppedWhilePaused(1)
-    counter.add([at(0, 3)])
+    const afterResume = afterDroppedWhilePaused(countOf([at(0, 1), at(0, 4)]), 2)
 
-    counter.add([at(0, 2)])
+    expect(afterCounting(afterResume, [at(0, 2), at(0, 3)]).total).toBe(4)
+  })
 
-    expect(counter.count()).toBe(3)
+  it('counting leaves the count it was given untouched', () => {
+    const before = countOf([at(0, 5)])
+
+    afterCounting(before, [at(0, 6), at(0, 4)])
+    afterDroppedWhilePaused(before, 3)
+
+    expect(before).toEqual(countOf([at(0, 5)]))
   })
 })

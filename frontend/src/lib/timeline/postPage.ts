@@ -22,3 +22,17 @@ export function decidePostPage(input: PostPageInput): PostPageDecision {
   if (input.iteration >= input.iterationCap) return 'offer-continue'
   return { kind: 'continue', cursor: input.nextCursor }
 }
+
+// A page rejected as stale is asked again from the window's fresh position.
+// Each retry spends one of the gesture's iterations, like an empty page
+// does, so a storm of trims ends on the continue button and never loops
+// unseen.
+export function decideAfterStalePage(input: {
+  nextCursor: string | null
+  iteration: number
+  iterationCap: number
+}): Exclude<PostPageDecision, 'error-drop-overlay'> {
+  if (input.nextCursor === null) return 'stop'
+  if (input.iteration >= input.iterationCap) return 'offer-continue'
+  return { kind: 'continue', cursor: input.nextCursor }
+}

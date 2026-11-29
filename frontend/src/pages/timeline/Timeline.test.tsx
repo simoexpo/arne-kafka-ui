@@ -569,6 +569,21 @@ describe('Timeline', () => {
     expect(screen.getByText('p0·1')).toBeInTheDocument() // rows stay visible
   })
 
+  it('a page that fails takes the rows it had already shown off the screen', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', mk(9))
+    await emit(0, 'page_end', { cursor: cur({ 0: 9 }), exhausted: false })
+    scrollToBottom()
+    await emit(1, 'match', mk(8))
+    expect(await screen.findByText('p0·8')).toBeInTheDocument()
+
+    await emit(1, 'app_error', { code: 'kafka_error', message: 'broker gone', cluster: 'prod', retriable: true })
+
+    expect(screen.queryByText('p0·8')).not.toBeInTheDocument()
+    expect(screen.getByText('p0·9')).toBeInTheDocument()
+  })
+
   it('classifies a kafka page error as Kafka-unreachable, not a generic connection-lost banner', async () => {
     mockTail()
     render(<Timeline cluster="prod" topic="orders" />)
@@ -1056,7 +1071,7 @@ describe('Timeline', () => {
         // pauseMachine event resumes `pauseReason` unconditionally (unless
         // explicitly paused) — what THIS fix is responsible for, and what
         // this assertion actually isolates, is that pruning cleared
-        // `inspectingRef` in the SAME commit: without it, the live message
+        // `inspectionsRef` in the SAME commit: without it, the live message
         // below would still buffer (routing's `!inspecting` clause would
         // fail) even after `pauseReason` correctly resumed to 'none'.
         await emit(idx, 'page_end', { cursor: null, exhausted: true })
@@ -1082,10 +1097,10 @@ describe('Timeline', () => {
 
     // H1: `resetWindow` (both call sites — a jump and a filter change, see
     // Timeline.filter.test.tsx for the latter) used to drop the store but
-    // never touch `expandedKeysRef`/`inspectingRef` — the expanded row was
+    // never touch `inspectionsRef` — the expanded row was
     // gone from `rows()` for good, yet its key stayed "expanded" forever,
     // with no `onToggle` left to ever close it. Permanent phantom pause:
-    // live never merges again (useLiveTail gates on `!inspectingRef`), and
+    // live never merges again (useLiveTail gates on open inspections), and
     // the header would keep claiming "paused while inspecting" about a row
     // that no longer exists.
     it('a jump while inspecting clears the inspection — no permanent phantom pause (H1)', async () => {
@@ -2407,6 +2422,26 @@ describe('Timeline', () => {
       await emit(retryIdx, 'match', mk(9))
       await emit(retryIdx, 'page_end', { cursor: null, exhausted: true })
       expect(screen.getByText('p0·9')).toBeInTheDocument()
+    })
+
+    it('rejections that keep coming end on the continue button, with the last rejected rows off the screen', async () => {
+      const tail = mockTail()
+      render(<Timeline cluster="prod" topic="orders" windowCap={4} />)
+      for (const offset of [12, 11, 10, 9]) await emit(0, 'match', mk(offset))
+      await emit(0, 'page_end', { cursor: cur({ 0: 9 }), exhausted: false })
+      fireEvent.scroll(screen.getByTestId('timeline-scroll'), { target: { scrollTop: 0 } })
+      const firstPage = FakeEventSource.instances.length - 1
+      const retriesBeforeTheCap = 20
+
+      for (let rejection = 0; rejection <= retriesBeforeTheCap; rejection++) {
+        await act(async () => tail.handlers().onMessage(mk(13 + rejection)))
+        await emit(firstPage + rejection, 'match', mk(1))
+        await emit(firstPage + rejection, 'page_end', { cursor: cur({ 0: 1 }), exhausted: false })
+      }
+
+      expect(FakeEventSource.instances).toHaveLength(firstPage + 1 + retriesBeforeTheCap)
+      expect(screen.getByTestId('continue-scan')).toBeInTheDocument()
+      expect(screen.queryByText('p0·1')).not.toBeInTheDocument()
     })
 
     // Fix round 2 (re-review of 000fd9f), N6: a rejected page's own SSE

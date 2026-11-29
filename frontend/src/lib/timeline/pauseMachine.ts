@@ -96,3 +96,9 @@ export function nextPause({ pauseReason, attached, inspecting, intent }: PauseIn
         : idle(pauseReason)
   }
 }
+
+// While detached a live message is always buffered: merged, it would sit
+// next to a historical window with unloaded messages between them.
+export function routeOfLiveMessage(state: Pick<PauseInput, 'pauseReason' | 'attached' | 'inspecting'>): 'window' | 'buffer' {
+  return state.attached && state.pauseReason === 'none' && !state.inspecting ? 'window' : 'buffer'
+}

@@ -2,10 +2,6 @@ import type { TimelineDirection } from '../api/sse'
 import type { MessageOut } from '../api/types'
 import { decodeCursor, encodeCursor } from './timelineCursor'
 
-function partitionKey(partition: number, offset: number): string {
-  return `${partition}:${offset}`
-}
-
 /**
  * Insert `msg` into `arr` keeping it sorted ascending by offset. `arr` holds
  * one partition's messages — offset order is Kafka's own truth for that
@@ -23,7 +19,7 @@ function insertByOffsetAscending(arr: MessageOut[], msg: MessageOut): void {
 }
 
 /** Binary-searches `arr` (offset-ascending) for `offset`, returning its index or -1. */
-function findOffsetIndex(arr: MessageOut[], offset: number): number {
+function findOffsetIndex(arr: readonly MessageOut[], offset: number): number {
   let lo = 0
   let hi = arr.length
   while (lo < hi) {
@@ -34,17 +30,21 @@ function findOffsetIndex(arr: MessageOut[], offset: number): number {
   return lo < arr.length && arr[lo].offset === offset ? lo : -1
 }
 
+function holds(rowsByPartition: ReadonlyMap<number, readonly MessageOut[]>, msg: MessageOut): boolean {
+  return findOffsetIndex(rowsByPartition.get(msg.partition) ?? [], msg.offset) >= 0
+}
+
 // ===========================================================================
-// Sliding window store. `Timeline.tsx` drives `createSlidingWindowStore`
+// Sliding window store. `Timeline.tsx` drives these functions
 // exclusively.
 //
-// How it works (the per-rule reasoning is on each rule below): the store tracks two per-partition position maps — `bottomMap`
-// (exclusive upper bound for reading older) and `topMap` (inclusive lower
+// How it works (the per-rule reasoning is on each rule below): a window tracks two per-partition position maps — `bottomPositions`
+// (exclusive upper bound for reading older) and `topPositions` (inclusive lower
 // bound for reading newer) — updated on every page insert and on every
 // row-exact trim, so a cursor minted from either map, followed in the
 // opposite direction, reconstructs exactly what's missing on that side: no
 // gap, no duplicate. `attached` tracks whether the top edge is genuinely the
-// live tail (in which case `edges().top` is null, per the documented
+// live tail (in which case `edgesOf(window).top` is null, per the documented
 // interface) or a real, followable boundary left behind by a top trim.
 // ===========================================================================
 
@@ -53,13 +53,13 @@ export interface InsertOutcome {
   trimmedBottom: number
   /**
    * The store's REAL attachment state as of this call.
-   * NOT the same thing as `edges().top === null` — that also reads `null`
-   * whenever `topMap` is simply empty (e.g. a zero-row anchor page, legal
+   * NOT the same thing as `edgesOf(window).top === null` — that also reads `null`
+   * whenever `topPositions` is simply empty (e.g. a zero-row anchor page, legal
    * per the empty-page contract), which has nothing to do with whether the
    * window is genuinely attached to the tail. A caller deciding whether it
    * may now call `insertLive` (or otherwise treat the window as attached)
-   * must read THIS field (or call `isAttached()`), never infer it from
-   * `edges().top`.
+   * must read THIS field (or read `window.attached`), never infer it from
+   * `edgesOf(window).top`.
    */
   attached: boolean
   /**
@@ -68,140 +68,78 @@ export interface InsertOutcome {
    * inserted and no map was mutated; `trimmedTop`/`trimmedBottom` are both
    * `0` and `attached` reflects whatever it already was before this call.
    * The caller should re-issue the same request from the store's OWN fresh
-   * `edges()` instead of trusting anything about this outcome. Always
+   * `edgesOf` instead of trusting anything about this outcome. Always
    * `false` for `insertLive` (which has no start-position/staleness concept
    * at all).
    */
   rejectedStale: boolean
 }
 
-interface SlidingWindowStore {
-  /**
-   * Inserts one page's rows.
-   *
-   * `startPositions` is the cursor's positions the page was REQUESTED with,
-   * or `null` for an anchor-fetched page (Latest/Beginning/Offset/Timestamp
-   * — none of those start from a request cursor). `contCursor` is the
-   * response's own continuation cursor, or `null` when the backend reported
-   * `exhausted: true` (nothing more in `direction` from these positions).
-   *
-   * STALENESS PRECONDITION (enforced, not left to caller
-   * discipline): before touching anything, compares `startPositions` (per
-   * partition) against the CURRENT same-side map (`bottomMap` for `back`,
-   * `topMap` for `forward`). If the current value has already moved PAST
-   * what this page assumed — `back`: current `bottomMap[p]` is strictly
-   * GREATER than `startPositions[p]`; `forward`: current `topMap[p]` is
-   * strictly LESS than `startPositions[p]` — a CONCURRENT trim (a live
-   * insert, or another page) recovered exactly the range this in-flight
-   * page never asked about, and blindly merging its own row-derived
-   * tightening would regress the map back past that just-recovered range:
-   * an interior hole at the exact seam the trim was supposed to keep
-   * whole. Such a page is REJECTED WHOLESALE — no rows inserted, no map
-   * touched, `{ rejectedStale: true }` returned — rather than trying to
-   * merge only the "safe" part of it (there isn't a locally-safe partial
-   * merge: the page's own row-derived tightening has no way to know which
-   * of its rows fall inside the newly-recovered range and which don't,
-   * since `insertRows`' dedup only tells it about OFFSETS, not this map's
-   * timeline). The caller should re-issue the same logical request from
-   * the store's own fresh `edges()` instead.
-   */
-  insertPage(
-    rows: MessageOut[],
-    direction: TimelineDirection,
-    startPositions: Record<number, number> | null,
-    contCursor: string | null,
-    /**
-     * `attach`: only meaningful for a BACK-direction anchor bootstrap
-     * (`startPositions === null`) — controls whether this bootstrap claims
-     * the window covers the live tail.
-     * Latest genuinely reads from `hi`, so it attaches; Offset/Timestamp
-     * anchors land mid-topic and must NOT attach even though they, too, are
-     * back-direction anchor bootstraps with no request cursor. A forward
-     * anchor bootstrap (Beginning) ignores this entirely — its own
-     * attached transition only ever comes from a later forward page
-     * reporting `exhausted`, never from its own bootstrap. Defaults to
-     * `true` for the unit-test suite's ergonomics (most anchor-bootstrap
-     * tests here model Latest); production callers (Timeline.tsx) must
-     * always pass this explicitly, on every anchor call, and never lean on
-     * the default.
-     */
-    opts?: { attach?: boolean },
-  ): InsertOutcome
-  /**
-   * Live-tail rows: always extend the newest (top) end.
-   *
-   * PRECONDITION (enforced — throws if violated): only call this while
-   * attached (`isAttached()`/`InsertOutcome.attached` — NOT `edges().top
-   * === null`, which is not a safe proxy; see `InsertOutcome.attached`'s own
-   * doc comment). This is not an arbitrary rule: the
-   * per-partition ceiling this method advances `topMap` with is only sound
-   * while attached, because attached means every partition is genuinely
-   * caught up to the tail — the live feed then delivers each partition's
-   * real records in strictly increasing offset order, so any apparent
-   * "jump" between what the window already holds and a new live row can
-   * only be a span of legitimate holes (compaction tombstones, transaction
-   * markers), never a skipped real record. Advancing past a hole loses
-   * nothing. While DETACHED, a partition can be mid-recovery (some of its
-   * offsets evicted and still owed to a future forward page) and a live
-   * row arriving anyway could sit above that gap — advancing the ceiling
-   * would then abandon the gap forever, which is exactly why v1.3's design
-   * buffers live rows instead of applying them while detached: this store
-   * enforces that contract at the boundary rather than trying to make the
-   * update rule safe for a case that should never reach it.
-   */
-  insertLive(rows: MessageOut[]): InsertOutcome
-  /** Merged rows, newest-first (partition offset order within a partition, timestamp merge across partitions). */
-  rows(): readonly MessageOut[]
-  /**
-   * A READ-ONLY preview of what `rows()` would look like
-   * with `extraRows` also merged in — WITHOUT mutating anything (no `seen`
-   * update, no edge-map update, no cap enforcement). Lets a caller display
-   * an in-flight page's own accumulated matches progressively (product
-   * charter: "stream results") while the store itself still only ever
-   * commits once, atomically, at page-end (`insertPage`'s own contract:
-   * an anchor bootstrap's opposite-side seed needs the FULL page's rows,
-   * not a per-batch trickle, so the store can't sanely accept a page in
-   * pieces). Rows already committed (already in `seen`) are silently
-   * excluded from the overlay — they're already in `rows()` itself, and
-   * double-counting them would be a visible duplicate. Cheap: bounded by
-   * `extraRows`' own size (a page's matches, capped at the page limit),
-   * not the whole window.
-   */
-  previewWithOverlay(extraRows: readonly MessageOut[]): readonly MessageOut[]
-  /**
-   * Cursors minted from the current edge maps. `top` is `null` while the top
-   * edge is genuinely the live tail (`isAttached()`), OR while `topMap` is
-   * empty or INCOMPLETE — but the incompleteness check only APPLIES when
-   * `topCompletenessMatters` (see `createSlidingWindowStore`'s own doc
-   * comment, "When an incomplete opposite-seed actually matters"): an anchor
-   * bootstrap's opposite-side seed only ever covers partitions that
-   * returned ≥1 row this page, so a partition contributing zero rows would
-   * otherwise be silently omitted from a minted cursor, worse than null
-   * (nothing would ever trigger recovery for it) — but only for a
-   * HISTORICAL bootstrap; a Latest bootstrap's cold partitions hide nothing
-   * and are never masked. `bottom` is `null` only before the store has ever
-   * learned a bottom position at all (an empty, freshly created store) — no
-   * equivalent completeness check on this side yet (see the test suite's
-   * own note on the symmetric, currently-unaddressed gap).
-   */
-  edges(): { top: string | null; bottom: string | null }
-  /**
-   * The store's real, ungasked attachment state — same
-   * value as `InsertOutcome.attached`; `edges().top === null` is NOT a safe
-   * proxy for it (see `InsertOutcome.attached`'s own doc comment).
-   *
-   * Test/introspection surface only: every production call site already has
-   * an `InsertOutcome` in hand and reads `.attached` off that instead — see
-   * `Timeline.tsx`'s own commit path. Kept on the interface for the test
-   * suite's convenience (asserting attachment without threading an outcome
-   * through).
-   */
-  isAttached(): boolean
-  /** Both edge maps and the attachment stay as they were, so paging never re-reads the range already covered. */
-  retain(keep: (row: MessageOut) => boolean): void
-  clear(): void
-  /** Test/introspection surface only — no production caller (Timeline.tsx reads `rows().length`). */
-  totalCount(): number
+/** One loaded stretch of the merged timeline. The rules that change it are on `workingCopyOf`. */
+export type SlidingWindow = {
+  readonly cap: number
+  /** Per partition, offset-ascending. */
+  readonly rowsByPartition: ReadonlyMap<number, readonly MessageOut[]>
+  readonly bottomPositions: ReadonlyMap<number, number>
+  readonly topPositions: ReadonlyMap<number, number>
+  readonly attached: boolean
+  // Whether incomplete `topPositions` (relative to `bottomPositions`) is a real risk
+  // worth masking `edgesOf(window).top` for at all. Set true ONLY by a HISTORICAL
+  // (`attach: false`) back-anchor bootstrap — a cold/empty partition
+  // omitted from the top positions' opposite-side seed there genuinely hides a
+  // forward gap. A LATEST (`attach: true`) bootstrap never sets this:
+  // everything above a Latest anchor is, by construction, the live tail —
+  // a cold partition contributing zero rows there has nothing above it to
+  // hide (nothing has been produced yet, for ANY partition). Left false by
+  // default (and reset by `emptySlidingWindow`) so a Latest-mounted window's
+  // `edgesOf(window).top` is trusted the instant a trim detaches it.
+  readonly topCompletenessMatters: boolean
+  /** Merged rows, newest-first (partition offset order within a partition, timestamp merge across partitions). Keeps its identity while the rows stay the same. */
+  readonly rows: readonly MessageOut[]
+}
+
+export function emptySlidingWindow(cap = 2000): SlidingWindow {
+  return {
+    cap,
+    rowsByPartition: new Map(),
+    bottomPositions: new Map(),
+    topPositions: new Map(),
+    attached: false,
+    topCompletenessMatters: false,
+    rows: Object.freeze([]),
+  }
+}
+
+// Parameterized over WHICH partitions map to merge:
+// `mergeRows()` below merges the real, committed `partitions`;
+// `rowsWithOverlay` merges a throwaway temporary map instead, so the
+// two never duplicate this k-way merge logic (and can't drift apart).
+function mergeRowsFrom(parts: ReadonlyMap<number, readonly MessageOut[]>): MessageOut[] {
+  const entries = [...parts.entries()].sort((a, b) => a[0] - b[0])
+  const ptrs = entries.map(([, arr]) => arr.length - 1)
+  const result: MessageOut[] = []
+  for (;;) {
+    let bestIdx = -1
+    let bestTs = -Infinity
+    for (let i = 0; i < entries.length; i++) {
+      const ptr = ptrs[i]
+      if (ptr < 0) continue
+      const ts = entries[i][1][ptr].timestamp_ms ?? -Infinity
+      if (bestIdx === -1 || ts > bestTs) {
+        bestIdx = i
+        bestTs = ts
+      }
+    }
+    if (bestIdx === -1) break
+    const ptr = ptrs[bestIdx]
+    result.push(entries[bestIdx][1][ptr])
+    ptrs[bestIdx] = ptr - 1
+  }
+  return result
+}
+
+function mapToPositions(map: ReadonlyMap<number, number>): Record<number, number> {
+  return Object.fromEntries(map)
 }
 
 /**
@@ -233,9 +171,9 @@ interface SlidingWindowStore {
  * below.
  *
  * **The resolution:** `insertLive` throws unless the store is attached (the
- * internal `attached` flag — NOT `edges().top === null`, which this same
+ * internal `attached` flag — NOT `edgesOf(window).top === null`, which this same
  * comment's earlier revision already showed is a different condition) —
- * enforced at the top of the method, not left to caller discipline. This
+ * enforced at the top of the function, not left to caller discipline. This
  * isn't an arbitrary restriction; it's the exact
  * condition that makes an UNGUARDED, unconditional per-partition ceiling
  * correct:
@@ -319,8 +257,7 @@ interface SlidingWindowStore {
  *    attached again. Every one of those rows lands in one of three ways: (a)
  *    strictly above the window's current top (a genuine extension — the
  *    ceiling advances normally); (b) an exact duplicate of an offset the
- *    just-exhausted forward page already fetched — `insertRows`' `seen`
- *    dedup silently drops it, same as any other overlapping delivery; or (c)
+ *    just-exhausted forward page already fetched — `insertRows`' dedup silently drops it, same as any other overlapping delivery; or (c)
  *    at or below `bottomMap[p]` — `insertLive`'s own `safeRows` filter drops
  *    it (see its own comment; this is the real-usage case that filter
  *    exists for, not a hypothetical). None of the three is a gap risk.
@@ -368,13 +305,13 @@ interface SlidingWindowStore {
  * `min(offset)` (forward anchor's opposite/bottom side) — but ONLY when
  * that partition's entry is still ABSENT: this same
  * window can already hold a genuinely-established value for the opposite
- * side from an EARLIER insert with no `clear()` in between, and an
+ * side from an EARLIER insert with no `emptySlidingWindow` in between, and an
  * unrelated page's own row offsets are never grounds to clobber it — see
  * `insertPage`'s own doc comment on this seeding step. The motivating call
  * site (a `loadNewer` forward-anchor fallback that re-issued an anchor
- * without an intervening `clear()`) was deleted from `Timeline.tsx` and is
+ * without an intervening `emptySlidingWindow`) was deleted from `Timeline.tsx` and is
  * now production-unreachable — every anchor re-issue there goes through
- * `resetWindow`, which always `clear()`s first — so this guard is currently
+ * `resetWindow`, which always `emptySlidingWindow`s first — so this guard is currently
  * defensive-only, not exercised by any live call site. This is the
  * documented exception ("the edge map seeds from the response continuation
  * + row offsets instead" — see the design doc and this store's own brief);
@@ -385,14 +322,14 @@ interface SlidingWindowStore {
  * `insertPage`'s signature never receives).
  *
  * **When an incomplete opposite-seed actually matters:**
- * the completeness check (`edges()`'s own doc comment) that masks
- * `edges().top` when `topMap` is missing a partition `bottomMap` knows
+ * the completeness check (`edgesOf`'s own doc comment) that masks
+ * `edgesOf(window).top` when `topMap` is missing a partition `bottomMap` knows
  * about is only CONSULTED when `topCompletenessMatters` — set true by a
  * HISTORICAL (`attach: false`) back-anchor bootstrap, never by a Latest
  * (`attach: true`) one. A cold partition a Latest bootstrap never saw a row
  * for hides nothing (everything above a Latest anchor is, by construction,
  * the live tail, for every partition); treating it as an incompleteness
- * risk anyway left `edges().top` masked `null` FOREVER once such a window
+ * risk anyway left `edgesOf(window).top` masked `null` FOREVER once such a window
  * detached — a dead scroll-up with no cursor and no anchor-forward fallback
  * to fall back to for a 'default' context, trapping the reader.
  *
@@ -403,9 +340,9 @@ interface SlidingWindowStore {
  * harmless over-approximation given the design doc's own accepted
  * limitation that those anchors never open a forward cursor in practice) or
  * when a forward page reports `exhausted` (`contCursor === null` — caught
- * back up to the tail); it becomes `false` on any top trim. `edges().top`
+ * back up to the tail); it becomes `false` on any top trim. `edgesOf(window).top`
  * reports `null` while `attached` (and also, separately, while `topMap` is
- * empty or incomplete — see `edges()`'s own doc comment for that
+ * empty or incomplete — see `edgesOf`'s own doc comment for that
  * completeness check) — the map keeps tracking underneath regardless, so the
  * moment a top trim detaches the window, a correct boundary is already
  * sitting there from whichever rule last touched it. Crucially, a forward
@@ -416,24 +353,18 @@ interface SlidingWindowStore {
  * page happened to mention; this is what rule 2's soundness argument above
  * leans on.
  */
-export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
-  const partitions = new Map<number, MessageOut[]>()
-  const seen = new Set<string>()
-  const bottomMap = new Map<number, number>()
-  const topMap = new Map<number, number>()
-  let attached = false
-  // Whether an incomplete `topMap` (relative to `bottomMap`) is a real risk
-  // worth masking `edges().top` for at all. Set true ONLY by a HISTORICAL
-  // (`attach: false`) back-anchor bootstrap — a cold/empty partition
-  // omitted from `topMap`'s opposite-side seed there genuinely hides a
-  // forward gap. A LATEST (`attach: true`) bootstrap never sets this:
-  // everything above a Latest anchor is, by construction, the live tail —
-  // a cold partition contributing zero rows there has nothing above it to
-  // hide (nothing has been produced yet, for ANY partition). Left false by
-  // default (and reset by `clear()`) so a Latest-mounted window's
-  // `edges().top` is trusted the instant a trim detaches it.
-  let topCompletenessMatters = false
-  let cachedRows: readonly MessageOut[] | null = null
+// A working copy is private to the one call that opened it: it starts as
+// the window it is given, nothing it mutates is visible outside that call,
+// and sealing it hands back a new window.
+function workingCopyOf(window: SlidingWindow) {
+  const cap = window.cap
+  const partitions = new Map<number, readonly MessageOut[]>(window.rowsByPartition)
+  const rowsCopiedHere = new WeakSet<readonly MessageOut[]>()
+  const bottomMap = new Map<number, number>(window.bottomPositions)
+  const topMap = new Map<number, number>(window.topPositions)
+  let attached = window.attached
+  let topCompletenessMatters = window.topCompletenessMatters
+  let cachedRows: readonly MessageOut[] | null = window.rows
 
   function totalCount(): number {
     let n = 0
@@ -441,45 +372,26 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
     return n
   }
 
-  // Parameterized over WHICH partitions map to merge:
-  // `mergeRows()` below merges the real, committed `partitions`;
-  // `previewWithOverlay` merges a throwaway temporary map instead, so the
-  // two never duplicate this k-way merge logic (and can't drift apart).
-  function mergeRowsFrom(parts: ReadonlyMap<number, readonly MessageOut[]>): MessageOut[] {
-    const entries = [...parts.entries()].sort((a, b) => a[0] - b[0])
-    const ptrs = entries.map(([, arr]) => arr.length - 1)
-    const result: MessageOut[] = []
-    for (;;) {
-      let bestIdx = -1
-      let bestTs = -Infinity
-      for (let i = 0; i < entries.length; i++) {
-        const ptr = ptrs[i]
-        if (ptr < 0) continue
-        const ts = entries[i][1][ptr].timestamp_ms ?? -Infinity
-        if (bestIdx === -1 || ts > bestTs) {
-          bestIdx = i
-          bestTs = ts
-        }
-      }
-      if (bestIdx === -1) break
-      const ptr = ptrs[bestIdx]
-      result.push(entries[bestIdx][1][ptr])
-      ptrs[bestIdx] = ptr - 1
-    }
-    return result
-  }
-
   function mergeRows(): MessageOut[] {
     return mergeRowsFrom(partitions)
   }
 
+  // A partition's rows are shared with the window given until the first
+  // write to them: only then are they copied.
+  function writableRowsOf(partition: number): MessageOut[] {
+    const held = partitions.get(partition) ?? []
+    if (rowsCopiedHere.has(held)) return held as MessageOut[]
+    const copy = [...held]
+    rowsCopiedHere.add(copy)
+    partitions.set(partition, copy)
+    return copy
+  }
+
   function removeMessage(msg: MessageOut): void {
-    const arr = partitions.get(msg.partition)
-    if (!arr) return
-    const idx = findOffsetIndex(arr, msg.offset)
-    if (idx >= 0) arr.splice(idx, 1)
+    if (!holds(partitions, msg)) return
+    const arr = writableRowsOf(msg.partition)
+    arr.splice(findOffsetIndex(arr, msg.offset), 1)
     if (arr.length === 0) partitions.delete(msg.partition)
-    seen.delete(partitionKey(msg.partition, msg.offset))
   }
 
   /**
@@ -487,30 +399,19 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
    * partition — used for anchor opposite-side seeding, the same-direction
    * row-derived floor/ceiling, and `insertLive`'s ceiling.
    */
-  function insertRows(rows: MessageOut[]): { insertedMin: Map<number, number>; insertedMax: Map<number, number> } {
+  function insertRows(rows: readonly MessageOut[]): { insertedMin: Map<number, number>; insertedMax: Map<number, number> } {
     const insertedMin = new Map<number, number>()
     const insertedMax = new Map<number, number>()
     let changed = false
     for (const msg of rows) {
-      const k = partitionKey(msg.partition, msg.offset)
-      if (seen.has(k)) continue
-      seen.add(k)
-      let arr = partitions.get(msg.partition)
-      if (!arr) {
-        arr = []
-        partitions.set(msg.partition, arr)
-      }
-      insertByOffsetAscending(arr, msg)
+      if (holds(partitions, msg)) continue
+      insertByOffsetAscending(writableRowsOf(msg.partition), msg)
       changed = true
       insertedMin.set(msg.partition, Math.min(insertedMin.get(msg.partition) ?? Infinity, msg.offset))
       insertedMax.set(msg.partition, Math.max(insertedMax.get(msg.partition) ?? -Infinity, msg.offset))
     }
     if (changed) cachedRows = null
     return { insertedMin, insertedMax }
-  }
-
-  function mapToPositions(map: Map<number, number>): Record<number, number> {
-    return Object.fromEntries(map)
   }
 
   // Loop-based min/max — NOT a spread into `Math.min`/`Math.max` (`Math.min(...xs)`),
@@ -541,8 +442,7 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
    * for a `forward` page or a live insert — extends newer rows). Overflow
    * always trims from the OPPOSITE end, exactly `excess` rows, updating that
    * side's edge map from the exact trimmed offsets (rule 3, plus its
-   * completeness backfill on a top trim — see this function's home doc
-   * comment above). A top trim also detaches the window.
+   * completeness backfill on a top trim — see the rules on `workingCopyOf` above). A top trim also detaches the window.
    */
   function enforceCap(kind: 'bottom-insert' | 'top-insert'): InsertOutcome {
     const excess = totalCount() - cap
@@ -576,7 +476,7 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
       // NOT touch gets its boundary set fresh from what's actually still
       // there — `max(remaining offsets) + 1` — so the minted top edge is
       // complete over every partition the window holds the instant
-      // `attached` flips `false` and `edges().top` stops being masked,
+      // `attached` flips `false` and `edgesOf(window).top` stops being masked,
       // regardless of which of rules 1/2/3 last touched any given
       // partition, or whether any of them ever did.
       for (const [p, arr] of partitions) {
@@ -615,9 +515,14 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
   }
 
   return {
-    insertPage(rows, direction, startPositions, contCursor, opts) {
-      // Staleness precondition — see this method's own
-      // doc comment. Checked BEFORE any mutation: a rejected page must
+    insertPage(
+      rows: readonly MessageOut[],
+      direction: TimelineDirection,
+      startPositions: Record<number, number> | null,
+      contCursor: string | null,
+      opts?: { attach?: boolean },
+    ): InsertOutcome {
+      // Staleness precondition — see the exported `insertPage`'s doc comment. Checked BEFORE any mutation: a rejected page must
       // leave the store byte-for-byte as it was.
       if (isStale(direction, startPositions)) {
         return { trimmedTop: 0, trimmedBottom: 0, attached, rejectedStale: true }
@@ -627,8 +532,7 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
       if (startPositions === null) {
         // Anchor bootstrap: seed the OPPOSITE-direction edge from row
         // offsets — the one case with no continuation to draw from on that
-        // side at all (see the home doc comment's "one gap none of the three
-        // rules fill" section).
+        // side at all (see "the one gap none of the three rules fill" on `workingCopyOf`).
         //
         // Only fill entries that are still ABSENT outright — never
         // unconditionally `.set()`. An opposite-side seed is an ESTIMATE for
@@ -636,7 +540,7 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
         // THIS page's own row offsets, nothing about the map's true
         // history), and this same window can already hold a
         // genuinely-established, independently-verified value for it from
-        // an EARLIER insert with no `clear()` in between (e.g. an earlier
+        // an EARLIER insert with no `emptySlidingWindow` in between (e.g. an earlier
         // same-direction page's own rule-1 fill/cursor override — see
         // below — already having set the real edge for this side, before
         // this anchor bootstrap ran; NOT `insertLive`, which only ever
@@ -679,7 +583,7 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
         mergeCursorInto(direction === 'back' ? bottomMap : topMap, contCursor)
       }
 
-      // Attached transitions (see home doc comment): a back-anchor bootstrap
+      // Attached transitions (see the rules on `workingCopyOf`): a back-anchor bootstrap
       // starts at the tail — but ONLY when the caller confirms this
       // particular bootstrap is Latest-style (Offset/Timestamp
       // anchors are also back-direction, startPositions === null bootstraps,
@@ -692,14 +596,13 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
 
       return enforceCap(direction === 'back' ? 'bottom-insert' : 'top-insert')
     },
-    insertLive(rows) {
-      // Precondition, enforced (see the class doc comment's "The resolution"
-      // section): only sound while attached. A caller violating this is a
+    insertLive(rows: readonly MessageOut[]): InsertOutcome {
+      // Precondition, enforced (see "The resolution" on `workingCopyOf`): only sound while attached. A caller violating this is a
       // programming error (the live-tail subscription must buffer live rows
       // while detached, per v1.3), not a data condition to tolerate quietly.
       if (!attached) {
         throw new Error(
-          'insertLive called while detached: live rows must be buffered by the caller until the window re-attaches (isAttached() / InsertOutcome.attached becomes true)',
+          'insertLive called while detached: live rows must be buffered by the caller until the window re-attaches (window.attached / InsertOutcome.attached becomes true)',
         )
       }
       // Defensive drop — filter out anything at or below `bottomMap[p]`
@@ -709,8 +612,7 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
       // that was genuinely above the window's top at the moment it was
       // buffered — but forward paging can keep running for a while after
       // that (advancing `bottomMap` via rule 1's row-derived tightening, or
-      // via a bottom trim) before the buffer is actually flushed through
-      // this method, once the store re-attaches. A buffered row can
+      // via a bottom trim) before the buffer is actually flushed through this function, once the store re-attaches. A buffered row can
       // therefore legitimately arrive here already covered by what forward
       // recovery has since fetched (or already trimmed back out) — this
       // filter is what makes that safe, not just defensive. One
@@ -719,88 +621,204 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
       // no caller-visible signal at all) — an accepted limitation (the row
       // was never displayed and never will be, so there is nothing
       // meaningful to surface), not a bug, but deliberately noted here so
-      // it isn't mistaken for telemetry this method doesn't provide.
+      // it isn't mistaken for telemetry this function doesn't provide.
       const safeRows = rows.filter((r) => r.offset >= (bottomMap.get(r.partition) ?? -Infinity))
       const { insertedMax } = insertRows(safeRows)
-      // Unconditional ceiling (see the class doc comment's rule 2): sound only because of the attached check above.
+      // Unconditional ceiling (see rule 2 on `workingCopyOf`): sound only because of the attached check above.
       for (const [p, max] of insertedMax) topMap.set(p, Math.max(topMap.get(p) ?? -Infinity, max + 1))
       return enforceCap('top-insert')
     },
-    rows() {
-      if (cachedRows === null) cachedRows = Object.freeze(mergeRows())
-      return cachedRows
-    },
-    previewWithOverlay(extraRows) {
-      if (extraRows.length === 0) {
-        if (cachedRows === null) cachedRows = Object.freeze(mergeRows())
-        return cachedRows
-      }
-      // Shallow-clone the partitions map: untouched partitions share the
-      // SAME underlying array (safe — read-only from here), only the
-      // partitions `extraRows` actually touches get their own cloned copy
-      // before insertion, so `partitions` itself is never mutated.
-      const temp = new Map<number, MessageOut[]>(partitions)
-      const tempSeen = new Set<string>()
-      const cloned = new Set<number>()
-      for (const msg of extraRows) {
-        const k = partitionKey(msg.partition, msg.offset)
-        if (seen.has(k) || tempSeen.has(k)) continue // already committed, or already added to this overlay
-        tempSeen.add(k)
-        if (!cloned.has(msg.partition)) {
-          temp.set(msg.partition, [...(temp.get(msg.partition) ?? [])])
-          cloned.add(msg.partition)
-        }
-        insertByOffsetAscending(temp.get(msg.partition)!, msg)
-      }
-      return Object.freeze(mergeRowsFrom(temp))
-    },
-    edges() {
-      const bottom = bottomMap.size === 0 ? null : encodeCursor(mapToPositions(bottomMap))
-      // Completeness check (see this method's own doc comment above):
-      // `topMap` is trustworthy as a minted cursor only if it has an entry
-      // for every partition `bottomMap` knows about — `bottomMap`, right
-      // after any back-direction request, is authoritatively complete over
-      // every partition that request touched (rule 1), which for an ANCHOR
-      // request is every partition of the topic. `topMap`'s own anchor
-      // opposite-seed has no equivalent guarantee (only partitions with
-      // ≥1 row this page get seeded) — this is the ONLY event that can
-      // create the discrepancy this check catches.
-      //
-      // This check is only CONSULTED when
-      // `topCompletenessMatters` — i.e. when the window's provenance
-      // includes a historical anchor bootstrap. A Latest-only window never
-      // sets that flag, so an omitted cold partition (harmless there — see
-      // the flag's own doc comment) never masks `edges().top`.
-      const topComplete = !topCompletenessMatters || [...bottomMap.keys()].every((p) => topMap.has(p))
-      const top = attached || topMap.size === 0 || !topComplete ? null : encodeCursor(mapToPositions(topMap))
-      return { top, bottom }
-    },
-    isAttached() {
-      return attached
-    },
-    retain(keep) {
+    retain(keep: (row: MessageOut) => boolean): void {
       for (const [partition, held] of partitions) {
         const kept = held.filter(keep)
         if (kept.length === held.length) continue
         // The top-trim backfill reads a partition's top position off the rows it still holds:
         // one about to lose rows needs that position planted while they are still here.
         if (!topMap.has(partition)) topMap.set(partition, held[held.length - 1].offset + 1)
-        const keptOffsets = new Set(kept.map((row) => row.offset))
-        for (const row of held) if (!keptOffsets.has(row.offset)) seen.delete(partitionKey(partition, row.offset))
         if (kept.length === 0) partitions.delete(partition)
         else partitions.set(partition, kept)
         cachedRows = null
       }
     },
-    clear() {
-      partitions.clear()
-      seen.clear()
-      bottomMap.clear()
-      topMap.clear()
-      attached = false
-      topCompletenessMatters = false
-      cachedRows = null
+    sealed(): SlidingWindow {
+      return {
+        cap,
+        rowsByPartition: partitions,
+        bottomPositions: bottomMap,
+        topPositions: topMap,
+        attached,
+        topCompletenessMatters,
+        rows: cachedRows ?? Object.freeze(mergeRows()),
+      }
     },
-    totalCount,
   }
+}
+
+// The one way a window changes: a change that skipped the seal would be lost.
+function changedBy<Outcome>(
+  window: SlidingWindow,
+  change: (copy: Omit<ReturnType<typeof workingCopyOf>, 'sealed'>) => Outcome,
+): { window: SlidingWindow; outcome: Outcome } {
+  const copy = workingCopyOf(window)
+  const outcome = change(copy)
+  return { window: copy.sealed(), outcome }
+}
+
+/**
+ * Inserts one page's rows.
+ *
+ * `startPositions` is the cursor's positions the page was REQUESTED with,
+ * or `null` for an anchor-fetched page (Latest/Beginning/Offset/Timestamp
+ * — none of those start from a request cursor). `contCursor` is the
+ * response's own continuation cursor, or `null` when the backend reported
+ * `exhausted: true` (nothing more in `direction` from these positions).
+ *
+ * STALENESS PRECONDITION (enforced, not left to caller
+ * discipline): before touching anything, compares `startPositions` (per
+ * partition) against the CURRENT same-side map (`bottomMap` for `back`,
+ * `topMap` for `forward`). If the current value has already moved PAST
+ * what this page assumed — `back`: current `bottomMap[p]` is strictly
+ * GREATER than `startPositions[p]`; `forward`: current `topMap[p]` is
+ * strictly LESS than `startPositions[p]` — a CONCURRENT trim (a live
+ * insert, or another page) recovered exactly the range this in-flight
+ * page never asked about, and blindly merging its own row-derived
+ * tightening would regress the map back past that just-recovered range:
+ * an interior hole at the exact seam the trim was supposed to keep
+ * whole. Such a page is REJECTED WHOLESALE — no rows inserted, no map
+ * touched, `{ rejectedStale: true }` returned — rather than trying to
+ * merge only the "safe" part of it (there isn't a locally-safe partial
+ * merge: the page's own row-derived tightening has no way to know which
+ * of its rows fall inside the newly-recovered range and which don't,
+ * since `insertRows`' dedup only tells it about OFFSETS, not this map's
+ * timeline). The caller should re-issue the same logical request from
+ * the store's own fresh `edgesOf` instead.
+ */
+export function insertPage(
+  window: SlidingWindow,
+  rows: readonly MessageOut[],
+  direction: TimelineDirection,
+  startPositions: Record<number, number> | null,
+  contCursor: string | null,
+  /**
+   * `attach`: only meaningful for a BACK-direction anchor bootstrap
+   * (`startPositions === null`) — controls whether this bootstrap claims
+   * the window covers the live tail.
+   * Latest genuinely reads from `hi`, so it attaches; Offset/Timestamp
+   * anchors land mid-topic and must NOT attach even though they, too, are
+   * back-direction anchor bootstraps with no request cursor. A forward
+   * anchor bootstrap (Beginning) ignores this entirely — its own
+   * attached transition only ever comes from a later forward page
+   * reporting `exhausted`, never from its own bootstrap. Defaults to
+   * `true` for the unit-test suite's ergonomics (most anchor-bootstrap
+   * tests here model Latest); production callers (Timeline.tsx) must
+   * always pass this explicitly, on every anchor call, and never lean on
+   * the default.
+   */
+  opts?: { attach?: boolean },
+): { window: SlidingWindow; outcome: InsertOutcome } {
+  return changedBy(window, (copy) => copy.insertPage(rows, direction, startPositions, contCursor, opts))
+}
+
+/**
+ * Live-tail rows: always extend the newest (top) end.
+ *
+ * PRECONDITION (enforced — throws if violated): only call this while
+ * attached (`window.attached`/`InsertOutcome.attached` — NOT `edgesOf(window).top
+ * === null`, which is not a safe proxy; see `InsertOutcome.attached`'s own
+ * doc comment). This is not an arbitrary rule: the
+ * per-partition ceiling this function advances the top positions with is only sound
+ * while attached, because attached means every partition is genuinely
+ * caught up to the tail — the live feed then delivers each partition's
+ * real records in strictly increasing offset order, so any apparent
+ * "jump" between what the window already holds and a new live row can
+ * only be a span of legitimate holes (compaction tombstones, transaction
+ * markers), never a skipped real record. Advancing past a hole loses
+ * nothing. While DETACHED, a partition can be mid-recovery (some of its
+ * offsets evicted and still owed to a future forward page) and a live
+ * row arriving anyway could sit above that gap — advancing the ceiling
+ * would then abandon the gap forever, which is exactly why v1.3's design
+ * buffers live rows instead of applying them while detached: this store
+ * enforces that contract at the boundary rather than trying to make the
+ * update rule safe for a case that should never reach it.
+ */
+export function insertLive(window: SlidingWindow, rows: readonly MessageOut[]): { window: SlidingWindow; outcome: InsertOutcome } {
+  return changedBy(window, (copy) => copy.insertLive(rows))
+}
+
+/** Both edge maps and the attachment stay as they were, so paging never re-reads the range already covered. */
+export function narrowedTo(window: SlidingWindow, keep: (row: MessageOut) => boolean): SlidingWindow {
+  return changedBy(window, (copy) => copy.retain(keep)).window
+}
+
+/**
+ * A READ-ONLY preview of what `rows` would look like
+ * with `extraRows` also merged in — WITHOUT mutating anything (no edge-map update, no cap enforcement). Lets a caller display
+ * an in-flight page's own accumulated matches progressively (product
+ * charter: "stream results") while the store itself still only ever
+ * commits once, atomically, at page-end (`insertPage`'s own contract:
+ * an anchor bootstrap's opposite-side seed needs the FULL page's rows,
+ * not a per-batch trickle, so the store can't sanely accept a page in
+ * pieces). Rows already committed (already held by the window) are silently
+ * excluded from the overlay — they're already in `rows` itself, and
+ * double-counting them would be a visible duplicate. Cheap: bounded by
+ * `extraRows`' own size (a page's matches, capped at the page limit),
+ * not the whole window.
+ */
+export function rowsWithOverlay(window: SlidingWindow, extraRows: readonly MessageOut[]): readonly MessageOut[] {
+  if (extraRows.length === 0) return window.rows
+  const partitions = window.rowsByPartition
+  // Shallow-clone the partitions map: untouched partitions share the
+  // SAME underlying array (safe — read-only from here), only the
+  // partitions `extraRows` actually touches get their own cloned copy
+  // before insertion, so `partitions` itself is never mutated.
+  const temp = new Map<number, readonly MessageOut[]>(partitions)
+  const cloned = new Set<number>()
+  for (const msg of extraRows) {
+    if (holds(temp, msg)) continue // already committed, or already added to this overlay
+    if (!cloned.has(msg.partition)) {
+      temp.set(msg.partition, [...(temp.get(msg.partition) ?? [])])
+      cloned.add(msg.partition)
+    }
+    insertByOffsetAscending(temp.get(msg.partition) as MessageOut[], msg)
+  }
+  return Object.freeze(mergeRowsFrom(temp))
+}
+
+/**
+ * Cursors minted from the current edge maps. `top` is `null` while the top
+ * edge is genuinely the live tail (`window.attached`), OR while `topMap` is
+ * empty or INCOMPLETE — but the incompleteness check only APPLIES when
+ * `topCompletenessMatters` (see `SlidingWindow`'s own doc
+ * comment, "When an incomplete opposite-seed actually matters"): an anchor
+ * bootstrap's opposite-side seed only ever covers partitions that
+ * returned ≥1 row this page, so a partition contributing zero rows would
+ * otherwise be silently omitted from a minted cursor, worse than null
+ * (nothing would ever trigger recovery for it) — but only for a
+ * HISTORICAL bootstrap; a Latest bootstrap's cold partitions hide nothing
+ * and are never masked. `bottom` is `null` only before the store has ever
+ * learned a bottom position at all (an empty, freshly created store) — no
+ * equivalent completeness check on this side yet (see the test suite's
+ * own note on the symmetric, currently-unaddressed gap).
+ */
+export function edgesOf(window: SlidingWindow): { top: string | null; bottom: string | null } {
+  const { bottomPositions: bottomMap, topPositions: topMap, attached, topCompletenessMatters } = window
+  const bottom = bottomMap.size === 0 ? null : encodeCursor(mapToPositions(bottomMap))
+  // Completeness check (see this function's own doc comment above):
+  // `topMap` is trustworthy as a minted cursor only if it has an entry
+  // for every partition `bottomMap` knows about — `bottomMap`, right
+  // after any back-direction request, is authoritatively complete over
+  // every partition that request touched (rule 1), which for an ANCHOR
+  // request is every partition of the topic. `topMap`'s own anchor
+  // opposite-seed has no equivalent guarantee (only partitions with
+  // ≥1 row this page get seeded) — this is the ONLY event that can
+  // create the discrepancy this check catches.
+  //
+  // This check is only CONSULTED when
+  // `topCompletenessMatters` — i.e. when the window's provenance
+  // includes a historical anchor bootstrap. A Latest-only window never
+  // sets that flag, so an omitted cold partition (harmless there — see
+  // the flag's own doc comment) never masks `edgesOf(window).top`.
+  const topComplete = !topCompletenessMatters || [...bottomMap.keys()].every((p) => topMap.has(p))
+  const top = attached || topMap.size === 0 || !topComplete ? null : encodeCursor(mapToPositions(topMap))
+  return { top, bottom }
 }

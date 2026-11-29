@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { isAwaitingFilterValue, isIncompleteFieldExpression, parseFilterQuery, refinesFilter } from './filterQuery'
+import {
+  isAwaitingFilterValue,
+  isBeingComposed,
+  isIncompleteFieldExpression,
+  pageParamsUnder,
+  parseFilterQuery,
+  refinesFilter,
+} from './filterQuery'
 import type { MessageOut } from '../api/types'
 
 const mk = (partition: number, offset: number, ts: number, text = `v${offset}`): MessageOut => ({
@@ -253,5 +260,49 @@ describe('refinesFilter', () => {
     expect(refinesFilter(api('value.n>1'), api('value.n>10'))).toBe(false)
     expect(refinesFilter(api('key!=fo'), api('key!=foo'))).toBe(false)
     expect(refinesFilter(api('value.a!=x'), api('value.a!=xy'))).toBe(false)
+  })
+})
+
+describe('isBeingComposed', () => {
+  it('any text is, plain text too, while suggestions are open for it', () => {
+    expect(isBeingComposed('valueS', { suggestionsOpen: true })).toBe(true)
+  })
+
+  it('plain text with no suggestion open is ready to search', () => {
+    expect(isBeingComposed('valueS', { suggestionsOpen: false })).toBe(false)
+  })
+
+  it('a field with no operator yet is, whatever the suggestions', () => {
+    expect(isBeingComposed('value.user.name', { suggestionsOpen: false })).toBe(true)
+  })
+
+  it('an expression still waiting for its value is, whatever the suggestions', () => {
+    expect(isBeingComposed('key:', { suggestionsOpen: false })).toBe(true)
+  })
+
+  it('a finished expression with no suggestion open is ready to search', () => {
+    expect(isBeingComposed('value.user.name:bob', { suggestionsOpen: false })).toBe(false)
+  })
+})
+
+describe('pageParamsUnder', () => {
+  const page = { direction: 'back' as const, limit: 100, anchor: 'latest' as const }
+
+  it('no filter leaves the page request as it is', () => {
+    expect(pageParamsUnder(null, page)).toEqual(page)
+  })
+
+  it('a text filter adds its kind and text', () => {
+    expect(pageParamsUnder({ filter: 'key_contains', q: 'foo' }, page)).toEqual({ ...page, filter: 'key_contains', q: 'foo' })
+  })
+
+  it('a field filter adds its path, and a comparison its operator', () => {
+    expect(pageParamsUnder({ filter: 'json_cmp', q: '3', path: 'user.age', op: 'gt' }, page)).toEqual({
+      ...page,
+      filter: 'json_cmp',
+      q: '3',
+      path: 'user.age',
+      op: 'gt',
+    })
   })
 })

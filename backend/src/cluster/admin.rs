@@ -429,6 +429,45 @@ pub fn count_of(counts: &Mutex<HashMap<(String, String), u64>>, scope: &str, sub
         .unwrap_or(0)
 }
 
+struct HeadsWanted {
+    fresh: Vec<((String, i32), i64)>,
+    missing: Vec<(String, i32)>,
+    oldest_fresh_sample: Option<i64>,
+}
+
+/// A cached head answers only while younger than the caller's TTL; a TTL
+/// of zero accepts no age at all, so every head is fetched.
+fn fresh_and_missing_heads(
+    wanted: &[(String, i32)],
+    cached: impl Fn(&(String, i32)) -> Option<Stamped<i64>>,
+    ttl_ms: i64,
+    now: i64,
+) -> HeadsWanted {
+    let mut heads = HeadsWanted {
+        fresh: Vec::new(),
+        missing: Vec::new(),
+        oldest_fresh_sample: None,
+    };
+    for key in wanted {
+        match cached(key) {
+            Some(entry) if ttl_ms > 0 && now - entry.sampled_at < ttl_ms => {
+                heads.fresh.push((key.clone(), entry.value));
+                heads.oldest_fresh_sample = Some(
+                    heads
+                        .oldest_fresh_sample
+                        .map_or(entry.sampled_at, |oldest: i64| oldest.min(entry.sampled_at)),
+                );
+            }
+            _ => heads.missing.push(key.clone()),
+        }
+    }
+    heads
+}
+
+fn oldest_sample_backing(oldest_fresh_sample: Option<i64>, fetched_at: Option<i64>, now: i64) -> i64 {
+    [oldest_fresh_sample, fetched_at].into_iter().flatten().min().unwrap_or(now)
+}
+
 /// A view over the cluster's shared watermark cache, scoped to one request.
 ///
 /// High watermarks are the fastest-moving thing we read, and four call sites
@@ -481,19 +520,14 @@ impl<'a> Watermarks<'a> {
     /// caller's honest lower bound for anything it computes from them.
     pub fn ensure(&mut self, wanted: &[(String, i32)]) -> Result<i64, ApiError> {
         let now = now_ms();
-        let mut oldest = None;
-        let mut missing = Vec::new();
-        for key in wanted {
-            match self.handle.watermarks.get(key) {
-                Some(e) if self.ttl_ms > 0 && now - e.sampled_at < self.ttl_ms => {
-                    self.validated.insert(key.clone(), e.value);
-                    oldest = Some(oldest.map_or(e.sampled_at, |o: i64| o.min(e.sampled_at)));
-                }
-                _ => missing.push(key.clone()),
-            }
-        }
+        let HeadsWanted {
+            fresh,
+            missing,
+            oldest_fresh_sample,
+        } = fresh_and_missing_heads(wanted, |key| self.handle.watermarks.get(key), self.ttl_ms, now);
+        self.validated.extend(fresh);
         if missing.is_empty() {
-            return Ok(oldest.unwrap_or(now));
+            return Ok(oldest_sample_backing(oldest_fresh_sample, None, now));
         }
         for topic in missing
             .iter()
@@ -520,7 +554,7 @@ impl<'a> Watermarks<'a> {
         }
         // One lock, one sweep — not one per partition.
         self.handle.watermarks.insert_many(fetched, fetched_at);
-        Ok(oldest.map_or(fetched_at, |o: i64| o.min(fetched_at)))
+        Ok(oldest_sample_backing(oldest_fresh_sample, Some(fetched_at), now))
     }
 
     pub fn get(&self, topic: &str, partition: i32) -> Option<i64> {
@@ -1628,6 +1662,77 @@ mod tests {
     use super::super::group_lag_cache::Classification;
     use super::super::{ClusterHealth, HealthStatus};
     use super::*;
+
+    fn head(topic: &str, partition: i32) -> (String, i32) {
+        (topic.to_string(), partition)
+    }
+
+    fn cached_heads(entries: &[((String, i32), i64, i64)]) -> impl Fn(&(String, i32)) -> Option<Stamped<i64>> + '_ {
+        move |key| {
+            entries
+                .iter()
+                .find(|(k, _, _)| k == key)
+                .map(|&(_, value, sampled_at)| Stamped { value, sampled_at })
+        }
+    }
+
+    #[test]
+    fn a_cached_head_younger_than_the_ttl_is_served_and_an_older_one_is_fetched() {
+        let wanted = [head("orders", 0), head("orders", 1)];
+        let cache = [(head("orders", 0), 500, 9_000), (head("orders", 1), 700, 1_000)];
+
+        let sorted = fresh_and_missing_heads(&wanted, cached_heads(&cache), 5_000, 10_000);
+
+        assert_eq!(sorted.fresh, vec![(head("orders", 0), 500)]);
+        assert_eq!(sorted.missing, vec![head("orders", 1)]);
+    }
+
+    #[test]
+    fn a_head_sampled_exactly_one_ttl_ago_is_fetched_again() {
+        let wanted = [head("orders", 0)];
+        let cache = [(head("orders", 0), 500, 5_000)];
+
+        let sorted = fresh_and_missing_heads(&wanted, cached_heads(&cache), 5_000, 10_000);
+
+        assert_eq!(sorted.missing, vec![head("orders", 0)]);
+    }
+
+    #[test]
+    fn a_head_never_cached_is_fetched() {
+        let sorted = fresh_and_missing_heads(&[head("orders", 0)], cached_heads(&[]), 5_000, 10_000);
+
+        assert!(sorted.fresh.is_empty());
+        assert_eq!(sorted.missing, vec![head("orders", 0)]);
+        assert_eq!(sorted.oldest_fresh_sample, None);
+    }
+
+    #[test]
+    fn a_caller_that_accepts_no_age_gets_every_head_fetched_however_young_the_cache() {
+        let wanted = [head("orders", 0)];
+        let cache = [(head("orders", 0), 500, 9_999)];
+
+        let sorted = fresh_and_missing_heads(&wanted, cached_heads(&cache), 0, 10_000);
+
+        assert_eq!(sorted.missing, vec![head("orders", 0)]);
+    }
+
+    #[test]
+    fn the_oldest_sample_among_the_served_heads_is_reported() {
+        let wanted = [head("orders", 0), head("orders", 1)];
+        let cache = [(head("orders", 0), 500, 9_000), (head("orders", 1), 700, 8_000)];
+
+        let sorted = fresh_and_missing_heads(&wanted, cached_heads(&cache), 5_000, 10_000);
+
+        assert_eq!(sorted.oldest_fresh_sample, Some(8_000));
+    }
+
+    #[test]
+    fn values_are_only_as_old_as_the_oldest_of_cache_and_fetch() {
+        assert_eq!(oldest_sample_backing(Some(8_000), Some(10_000), 10_500), 8_000);
+        assert_eq!(oldest_sample_backing(None, Some(10_000), 10_500), 10_000);
+        assert_eq!(oldest_sample_backing(Some(8_000), None, 10_500), 8_000);
+        assert_eq!(oldest_sample_backing(None, None, 10_500), 10_500);
+    }
 
     /// Owner ruling 2026-11-04: Kafka Streams' bookkeeping topics hide with
     /// Kafka's own. A suffix alone is not proof, so a topic counts only when
