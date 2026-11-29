@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
+import type { ReactNode } from 'react'
 import { getSubjectOfId } from '../../api/client'
 import type { DecodedPayload } from '../../api/types'
 import { CopyButton } from '../CopyButton'
@@ -47,13 +48,15 @@ export function PayloadView({
   // ID (resolved to its subject server-side — exact under any naming
   // strategy). Optional: callers without router context render plain text.
   cluster,
+  action,
 }: {
   payload: DecodedPayload | null
   label: string
   cluster?: string
+  action?: ReactNode
 }) {
   const heading = (
-    <div className="mb-1 flex items-center gap-2 text-zinc-500">
+    <div className="mb-1 flex flex-wrap items-center gap-2 text-zinc-500">
       <span>{label}</span>
       {payload && <EncodingBadge encoding={payload.encoding} />}
       {payload && payload.schema_id !== null && (
@@ -64,6 +67,7 @@ export function PayloadView({
         )
       )}
       {payload && <CopyButton text={copyTextFor(payload)} label={label} />}
+      {action && <span className="ml-auto inline-flex">{action}</span>}
     </div>
   )
   if (payload === null) {

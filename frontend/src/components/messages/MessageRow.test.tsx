@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import { StrictMode } from 'react'
 import userEvent from '@testing-library/user-event'
 import { MessageRow } from './MessageRow'
+import { PILL_SHAPE } from './pillShape'
 import type { MessageOut } from '../../api/types'
 import { setTimeDisplayMode } from '../../lib/timeDisplayMode'
 import { withFixedTZ } from '../../test/timezone'
@@ -21,22 +22,51 @@ describe('MessageRow', () => {
     const onToggle = vi.fn()
     const message = msg()
     render(<MessageRow message={message} expanded onToggle={onToggle} onRepublish={onRepublish} />)
-    await userEvent.click(screen.getByRole('button', { name: 'Republish' }))
+    await userEvent.click(screen.getByRole('button', { name: 'republish' }))
     expect(onRepublish).toHaveBeenCalledWith(message)
     expect(onToggle).not.toHaveBeenCalled()
   })
 
+  it('puts republish on the value heading, beside its copy control', () => {
+    render(<MessageRow message={msg()} expanded onToggle={() => {}} onRepublish={() => {}} />)
+    const heading = screen.getByRole('button', { name: 'republish' }).closest('div')
+    expect(heading).toContainElement(screen.getByRole('button', { name: 'copy value' }))
+    expect(heading).not.toContainElement(screen.getByRole('button', { name: 'copy key' }))
+  })
+
+  it('offers to republish a message with no value', () => {
+    render(<MessageRow message={msg({ value: null })} expanded onToggle={() => {}} onRepublish={() => {}} />)
+    expect(screen.getByRole('button', { name: 'republish' })).toBeEnabled()
+  })
+
+  it('disables republishing a message whose value did not decode, saying why', () => {
+    const undecoded = msg({ value: { encoding: 'decode_error', text: 'AAEC', schema_id: null, error: 'no schema 9' } })
+    render(<MessageRow message={undecoded} expanded onToggle={() => {}} onRepublish={() => {}} />)
+    const button = screen.getByRole('button', { name: 'republish' })
+    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('title', 'the value is decode error: what is shown is not the bytes that were written')
+  })
+
+  it('draws republish in the pill shape of the encoding badges, in amber', () => {
+    render(<MessageRow message={msg()} expanded onToggle={() => {}} onRepublish={() => {}} />)
+    const button = screen.getByRole('button', { name: 'republish' })
+    expect(button).toHaveClass(...PILL_SHAPE.split(' '))
+    expect(button).toHaveClass('border-amber-300', 'text-amber-700')
+    expect(button.className).not.toMatch(/emerald/)
+    expect(button.className).not.toContain('dark:disabled:')
+  })
+
   it('has no republish button where publishing is not offered, nor on a collapsed row', () => {
     const { rerender } = render(<MessageRow message={msg()} expanded onToggle={() => {}} />)
-    expect(screen.queryByRole('button', { name: 'Republish' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'republish' })).not.toBeInTheDocument()
     rerender(<MessageRow message={msg()} expanded={false} onToggle={() => {}} onRepublish={() => {}} />)
-    expect(screen.queryByRole('button', { name: 'Republish' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'republish' })).not.toBeInTheDocument()
   })
 
   it('disables republishing a message with a binary header, naming the header', () => {
     const lossy = msg({ headers: [{ key: 'span', value: '\ufffd\u0001' }] })
     render(<MessageRow message={lossy} expanded onToggle={() => {}} onRepublish={() => {}} />)
-    const button = screen.getByRole('button', { name: 'Republish' })
+    const button = screen.getByRole('button', { name: 'republish' })
     expect(button).toBeDisabled()
     expect(button).toHaveAttribute('title', "the header 'span' is not text: what is shown is not the bytes that were written")
   })
@@ -44,7 +74,7 @@ describe('MessageRow', () => {
   it('disables republishing a message whose value is not text, saying why', () => {
     const binary = msg({ value: { encoding: 'bytes', text: 'AAEC', schema_id: null, error: null } })
     render(<MessageRow message={binary} expanded onToggle={() => {}} onRepublish={() => {}} />)
-    const button = screen.getByRole('button', { name: 'Republish' })
+    const button = screen.getByRole('button', { name: 'republish' })
     expect(button).toBeDisabled()
     expect(button).toHaveAttribute('title', 'the value is bytes: what is shown is not the bytes that were written')
   })

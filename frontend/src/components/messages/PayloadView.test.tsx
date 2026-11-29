@@ -11,6 +11,16 @@ vi.mock('../../api/client', async (importOriginal) => ({
 }))
 
 describe('PayloadView', () => {
+  it('adds nothing to its heading when it is given no action', () => {
+    const { container } = render(<PayloadView payload={null} label="key" />)
+    expect(container.querySelector('.ml-auto')).toBeNull()
+  })
+
+  it('pushes the action it is given to the end of its heading', () => {
+    render(<PayloadView payload={null} label="value" action={<button type="button">go</button>} />)
+    expect(screen.getByRole('button', { name: 'go' }).parentElement).toHaveClass('ml-auto')
+  })
+
   // With a cluster in hand (the message tab), the schema id resolves to its
   // subject+version on expansion (cached per id) and links straight to the
   // canonical URL — no redirect hop (owner ruling 2026-08-18).

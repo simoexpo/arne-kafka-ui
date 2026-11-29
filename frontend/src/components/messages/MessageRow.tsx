@@ -5,6 +5,7 @@ import { republishable } from '../../lib/republish'
 import { useTimeDisplayMode } from '../../lib/timeDisplayMode'
 import { EncodingBadge } from './EncodingBadge'
 import { PayloadView } from './PayloadView'
+import { PILL_SHAPE } from './pillShape'
 
 export function MessageRow({
   message,
@@ -39,6 +40,7 @@ export function MessageRow({
   const ts = message.timestamp_ms === null ? '—' : formatTimestamp(message.timestamp_ms, timeDisplayMode)
   const preview = message.value === null ? '∅ null' : message.value.text.replaceAll('\n', ' ')
   const isError = message.value?.encoding === 'decode_error'
+  const refusal = onRepublish ? republishable(message).refusal : null
   // The row is the sole affordance for opening/closing a message's
   // inspection view, so it must be keyboard-operable like any other
   // control. The whole row can't be the ARIA control: role="button"
@@ -136,22 +138,24 @@ export function MessageRow({
               </div>
             </div>
           </div>
-          <div>
-            <PayloadView payload={message.value} label="value" cluster={cluster} />
-          </div>
-          {onRepublish && (
-            <div className="md:col-span-2">
-              <button
-                type="button"
-                disabled={republishable(message).refusal !== null}
-                title={republishable(message).refusal ?? undefined}
-                onClick={() => onRepublish(message)}
-                className="rounded border border-line-strong px-3 py-1 font-sans text-sm hover:bg-raised disabled:opacity-50"
-              >
-                Republish
-              </button>
-            </div>
-          )}
+          <PayloadView
+            payload={message.value}
+            label="value"
+            cluster={cluster}
+            action={
+              onRepublish && (
+                <button
+                  type="button"
+                  disabled={refusal !== null}
+                  title={refusal ?? undefined}
+                  onClick={() => onRepublish(message)}
+                  className={`${PILL_SHAPE} border-amber-300 text-amber-700 hover:bg-amber-50 disabled:border-dashed disabled:border-line-strong disabled:text-zinc-500 disabled:hover:bg-transparent dark:border-amber-800 dark:text-amber-300 dark:hover:bg-amber-950`}
+                >
+                  republish
+                </button>
+              )
+            }
+          />
         </div>
       )}
     </div>

@@ -3,7 +3,7 @@ import { Fragment } from 'react'
 // Lightweight protobuf syntax coloring — a single tokenizing pass, no
 // parser and no external highlighter (the app stays self-contained). The
 // palette mirrors JsonView's: strings emerald, numbers sky, structure
-// muted; keywords take the amber the protobuf badge already wears.
+// muted; keywords are amber, the one hue far from both.
 const TOKEN = new RegExp(
   [
     String.raw`(\/\/[^\n]*|\/\*[\s\S]*?\*\/)`, // 1: comment

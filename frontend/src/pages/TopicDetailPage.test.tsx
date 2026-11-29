@@ -84,7 +84,7 @@ describe('TopicDetailView', () => {
       FakeEventSource.instances[0].emit('page_end', { cursor: null, exhausted: true })
     })
     await userEvent.click(await screen.findByTestId('message-row-toggle'))
-    await userEvent.click(screen.getByRole('button', { name: 'Republish' }))
+    await userEvent.click(screen.getByRole('button', { name: 'republish' }))
     const dialog = screen.getByRole('dialog', { name: 'publish messages' })
     expect(within(dialog).getByLabelText('key')).toHaveValue('order-42')
     expect(within(dialog).getByLabelText('value')).toHaveValue('paid')

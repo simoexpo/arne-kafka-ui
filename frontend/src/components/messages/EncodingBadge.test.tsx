@@ -7,6 +7,12 @@ describe('EncodingBadge', () => {
     render(<EncodingBadge encoding="avro" />)
     expect(screen.getByText('avro')).toBeInTheDocument()
   })
+  it('draws protobuf in teal, leaving amber to warnings and writes', () => {
+    render(<EncodingBadge encoding="protobuf" />)
+    const badge = screen.getByText('protobuf')
+    expect(badge.className).toMatch(/teal/)
+    expect(badge.className).not.toMatch(/amber/)
+  })
   it('styles decode_error as an error', () => {
     render(<EncodingBadge encoding="decode_error" />)
     expect(screen.getByText('decode_error').className).toMatch(/red/)
