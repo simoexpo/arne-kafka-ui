@@ -20,15 +20,17 @@ const confirm = async (name: string) => {
 }
 
 describe('PublishDialog', () => {
+  const onPublished = vi.fn()
   const open = (editable: boolean, blocked: string | null, schema = { key: null, value: null } as { key: string | null; value: string | null }) => {
+    onPublished.mockClear()
     vi.mocked(client.publishCheck).mockResolvedValue({ editable, schema, blocked, as_of: Date.now() })
-    renderWithQuery(<PublishDialog cluster="prod" topic="orders" onClose={() => {}} />)
+    renderWithQuery(<PublishDialog cluster="prod" topic="orders" onClose={() => {}} onPublished={onPublished} />)
   }
 
   it('closes from a corner button instead of a text link', async () => {
     vi.mocked(client.publishCheck).mockResolvedValue({ editable: true, schema: { key: null, value: null }, blocked: null, as_of: Date.now() })
     const onClose = vi.fn()
-    renderWithQuery(<PublishDialog cluster="prod" topic="orders" onClose={onClose} />)
+    renderWithQuery(<PublishDialog cluster="prod" topic="orders" onClose={onClose} onPublished={() => {}} />)
     expect(await screen.findByRole('dialog')).toHaveClass('w-[56rem]', 'max-w-[calc(100vw-2rem)]')
     expect(screen.getByRole('dialog').parentElement).toHaveClass('py-12')
     expect(screen.getByRole('dialog').parentElement).not.toHaveClass('overflow-y-auto')
@@ -46,7 +48,7 @@ describe('PublishDialog', () => {
     expect(screen.getByRole('button', { name: 'Publish' })).toBeDisabled()
   })
 
-  it('publishes one message with its key, headers and partition, and shows where it landed', async () => {
+  it('publishes one message with its key, headers and partition, and hands over where it landed', async () => {
     open(true, null)
     vi.mocked(client.publishMessages).mockResolvedValue({ published: [{ partition: 2, offset: 7, error: null }], as_of: Date.now() })
     await screen.findByRole('dialog')
@@ -59,9 +61,26 @@ describe('PublishDialog', () => {
     expect(client.publishMessages).toHaveBeenCalledWith('prod', 'orders', [
       { key: 'k1', value: '{"a":1}', headers: [{ key: 'source', value: 'arne' }], partition: 2 },
     ], 'java')
-    const outcome = await screen.findByTestId('published-0')
-    expect(outcome).toHaveTextContent('partition 2')
-    expect(outcome).toHaveTextContent('offset 7')
+    await vi.waitFor(() => expect(onPublished).toHaveBeenCalledWith([{ partition: 2, offset: 7, error: null }]))
+  })
+
+  it('stays open saying which message was not delivered', async () => {
+    open(true, null)
+    vi.mocked(client.publishMessages).mockResolvedValue({
+      published: [{ partition: 2, offset: 7, error: null }, { partition: null, offset: null, error: 'message timed out' }],
+      as_of: Date.now(),
+    })
+    await screen.findByRole('dialog')
+    await userEvent.click(screen.getByLabelText('a list'))
+    const list = screen.getByLabelText('messages (JSON array)')
+    await userEvent.clear(list)
+    await userEvent.paste('[{"value":"a"},{"value":"b"}]')
+    await confirm('Publish')
+    const delivered = await screen.findByTestId('published-0')
+    expect(delivered).toHaveTextContent('partition 2')
+    expect(delivered).toHaveTextContent('offset 7')
+    expect(screen.getByTestId('published-1')).toHaveTextContent('message timed out')
+    expect(onPublished).not.toHaveBeenCalled()
   })
 
   it('places by key as the Java client does unless librdkafka is chosen', async () => {

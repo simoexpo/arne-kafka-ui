@@ -10,12 +10,13 @@ type Mode = 'single' | 'list'
 // Publishes on an editable topic: one message from a form, or a JSON list.
 // Only reachable on a cluster that opted into edits, and the topic is checked
 // first — one whose subject holds a schema gets the reason and no way to
-// send. Every message's landing is reported on its own: a batch that half
-// failed says which half.
-export function PublishDialog({ cluster, topic, onClose }: {
+// send. A publish that delivered everything is handed to `onPublished`; one
+// that did not stays here and says which messages failed.
+export function PublishDialog({ cluster, topic, onClose, onPublished }: {
   cluster: string
   topic: string
   onClose: () => void
+  onPublished: (published: Published[]) => void
 }) {
   const check = useQuery({ queryKey: ['publish-check', cluster, topic], queryFn: ({ signal }) => publishCheck(cluster, topic, signal) })
   const [mode, setMode] = useState<Mode>('single')
@@ -30,7 +31,12 @@ export function PublishDialog({ cluster, topic, onClose }: {
   const parsed: { messages: NewMessage[]; error: string | null } =
     mode === 'single' ? singleMessage(key, value, tombstone, headersText, partitionText) : parseList(listText)
 
-  const send = useMutation({ mutationFn: (messages: NewMessage[]) => publishMessages(cluster, topic, messages, partitioner) })
+  const send = useMutation({
+    mutationFn: (messages: NewMessage[]) => publishMessages(cluster, topic, messages, partitioner),
+    onSuccess: ({ published }) => {
+      if (published.every((outcome) => outcome.error === null)) onPublished(published)
+    },
+  })
   const blocked = check.data?.blocked ?? null
   const canPublish =
     check.data !== undefined && blocked === null && parsed.error === null && parsed.messages.length > 0 && !send.isPending

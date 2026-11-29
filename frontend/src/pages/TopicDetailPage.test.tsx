@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { screen } from '@testing-library/react'
+import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { renderWithRouter } from '../test/utils'
 import { FakeEventSource } from '../test/fake-event-source'
@@ -16,7 +16,14 @@ vi.mock('../api/client', async (importOriginal) => ({
     version: null,
   }),
   publishCheck: vi.fn().mockResolvedValue({ actions: { reset_offsets: true, publish: true }, schema: { key: null, value: null }, blocked: null, as_of: 0 }),
+  publishMessages: vi.fn(),
 }))
+
+const confirmPublish = async () => {
+  await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Publish' }))
+  await new Promise((r) => setTimeout(r, 650))
+  await userEvent.click(screen.getByRole('button', { name: /^Confirm: / }))
+}
 
 // The default tab is Messages, which mounts a Timeline that opens a real
 // EventSource on render (timeline page load + live tail) — every test here
@@ -48,6 +55,18 @@ describe('TopicDetailView', () => {
     await renderWithRouter(<TopicDetailView cluster="prod" topic="orders" />)
     await userEvent.click(await screen.findByRole('button', { name: 'Publish' }))
     expect(screen.getByRole('dialog', { name: 'publish messages' })).toBeInTheDocument()
+  })
+
+  it('closes the publish window once everything is delivered and confirms where it landed', async () => {
+    vi.mocked(client.getTopicDetail).mockResolvedValue(detail)
+    vi.mocked(client.publishMessages).mockResolvedValue({ published: [{ partition: 1, offset: 40, error: null }], as_of: Date.now() })
+    await renderWithRouter(<TopicDetailView cluster="prod" topic="orders" />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Publish' }))
+    await userEvent.type(screen.getByLabelText('value'), 'hello')
+    await vi.waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Publish' })).toBeEnabled())
+    await confirmPublish()
+    expect(await screen.findByText('published 1 message at p1·40')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it('has no publish button on a cluster that only opted into offset resets', async () => {

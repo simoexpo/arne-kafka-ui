@@ -1,9 +1,11 @@
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useParams } from '@tanstack/react-router'
 import { getTopicDetail } from '../api/client'
 import { useClusters } from '../layout/AppShell'
+import type { Published } from '../api/types'
 import { PublishDialog } from '../components/PublishDialog'
+import { PublishedNotice } from '../components/PublishedNotice'
 import { CopyButton } from '../components/CopyButton'
 import { Panel } from '../components/Panel'
 import { StalenessChip } from '../components/StalenessChip'
@@ -19,6 +21,8 @@ type Tab = (typeof TABS)[number]
 export function TopicDetailView({ cluster, topic }: { cluster: string; topic: string }) {
   const [tab, setTab] = useTabParam<Tab>(TABS, 'Messages')
   const [publishing, setPublishing] = useState(false)
+  const [lastPublished, setLastPublished] = useState<Published[] | null>(null)
+  const forgetLastPublished = useCallback(() => setLastPublished(null), [])
   const connection = useClusters().data?.clusters.find((c) => c.name === cluster)
   const detail = useQuery({
     queryKey: ['topic', cluster, topic],
@@ -43,6 +47,7 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
         </h1>
         <StalenessChip asOf={detail.data?.as_of ?? null} refreshing={detail.isFetching} failed={detail.isError} />
         <AccessOps on="topic" operations={detail.data?.authorized_operations ?? null} />
+        {lastPublished && <PublishedNotice published={lastPublished} onExpire={forgetLastPublished} />}
         {detail.data && connection?.actions.publish && (
           <button
             type="button"
@@ -54,7 +59,15 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
         )}
       </div>
       {publishing && (
-        <PublishDialog cluster={cluster} topic={topic} onClose={() => setPublishing(false)} />
+        <PublishDialog
+          cluster={cluster}
+          topic={topic}
+          onClose={() => setPublishing(false)}
+          onPublished={(published) => {
+            setPublishing(false)
+            setLastPublished(published)
+          }}
+        />
       )}
       <div role="tablist" className="flex gap-1 border-b border-line">
         {TABS.map((t) => (
