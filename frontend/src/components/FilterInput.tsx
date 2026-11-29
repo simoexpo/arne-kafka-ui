@@ -71,7 +71,10 @@ export function FilterInput({
       e.preventDefault()
       setPickedRow(highlightClamped <= 0 ? rows.length - 1 : highlightClamped - 1)
     } else if (e.key === 'Enter' || e.key === 'Tab') {
-      if (highlightClamped === NO_ROW) return
+      if (highlightClamped === NO_ROW) {
+        if (e.key === 'Enter') setDismissed(true)
+        return
+      }
       e.preventDefault()
       accept(rows[highlightClamped])
     } else if (e.key === 'Escape') {

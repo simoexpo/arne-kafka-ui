@@ -8,7 +8,7 @@ import { describeError } from '../../api/errors'
 import { createFieldPathMemory } from '../../lib/fieldPaths'
 import { createMessageCounter } from '../../lib/timeline/messageCounter'
 import { isAwaitingFilterValue, isIncompleteFieldExpression, parseFilterQuery, refinesFilter, type FilterQueryApi } from '../../lib/filterQuery'
-import { proposalsAreOptional, proposalsFor } from '../../lib/filterProposals'
+import { proposalsFor } from '../../lib/filterProposals'
 import { formatWindowRange } from '../../lib/format'
 import { decodeCursor } from '../../lib/timelineCursor'
 import { createSlidingWindowStore, type InsertOutcome } from '../../lib/timelineStore'
@@ -775,12 +775,11 @@ export function Timeline({
   const [proposalsOpen, setProposalsOpen] = useState(false)
   useEffect(() => {
     if (filterText === appliedFilterRef.current) return
-    // Plain text is never held (owner ruling 2026-11-20): it is a search in
-    // its own right and its field suggestions are only on offer.
-    const composing =
-      (proposalsOpen && !proposalsAreOptional(filterText)) ||
-      isIncompleteFieldExpression(filterText) ||
-      isAwaitingFilterValue(filterText)
+    // Open suggestions hold any text, plain text too: searching it would
+    // narrow the window before the reader picks the field they were
+    // looking for (owner ruling 2026-11-24). Enter or leaving the box
+    // closes them, and the text is then searched as typed.
+    const composing = proposalsOpen || isIncompleteFieldExpression(filterText) || isAwaitingFilterValue(filterText)
     if (composing) return
     const id = setTimeout(() => {
       filterDebounceIdRef.current = null

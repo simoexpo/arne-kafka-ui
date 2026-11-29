@@ -138,6 +138,14 @@ describe('FilterInput with optional proposals', () => {
     expect(input).not.toHaveAttribute('aria-activedescendant')
   })
 
+  it('Enter with no row picked closes the rows', () => {
+    const { input } = setup()
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+  })
+
   it('Enter and Tab leave the typed text alone until a row is picked', () => {
     const { input, onChange } = setup()
 

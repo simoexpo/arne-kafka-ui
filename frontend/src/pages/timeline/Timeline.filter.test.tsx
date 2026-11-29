@@ -1150,21 +1150,62 @@ describe('Timeline filter box: a window loaded unfiltered is narrowed in place',
 })
 
 describe('Timeline filter box: plain text that also matches a field name', () => {
-  it('runs as a plain search while the field stays on offer', async () => {
+  async function loadOneMessageAndType(text: string) {
     mockTail()
     render(<Timeline cluster="prod" topic="orders" />)
     await emit(0, 'match', mk(1, { value: { encoding: 'json', text: '{"status":"open"}', schema_id: null, error: null } }))
     await emit(0, 'page_end', { cursor: cur({ 0: 1 }), exhausted: false })
     const input = screen.getByLabelText('filter messages')
     fireEvent.focus(input)
+    typeFilter(text)
+    await settle()
+    return input
+  }
+  const pagesAsked = () => FakeEventSource.instances.filter((source) => source.url.includes('/timeline?')).length
+  const searchFor = (q: string) => url({ direction: 'back', limit: '100', cursor: cur({ 0: 1 }), filter: 'contains', q })
 
-    typeFilter('stat')
+  it('is not searched while the field stays on offer', async () => {
+    await loadOneMessageAndType('stat')
+
+    expect(screen.getAllByTestId('filter-proposal').map((el) => el.textContent)).toEqual(['value.status'])
+    expect(pagesAsked()).toBe(1)
+  })
+
+  it('is searched once Enter is pressed with no offered field picked', async () => {
+    const input = await loadOneMessageAndType('stat')
+
+    fireEvent.keyDown(input, { key: 'Enter' })
     await settle()
 
-    expect(FakeEventSource.instances.at(-1)!.url).toBe(
-      url({ direction: 'back', limit: '100', cursor: cur({ 0: 1 }), filter: 'contains', q: 'stat' }),
-    )
-    expect(screen.getAllByTestId('filter-proposal').map((el) => el.textContent)).toEqual(['value.status'])
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(searchFor('stat'))
+    expect(screen.queryByTestId('filter-proposal')).toBeNull()
+  })
+
+  it('is searched once the filter box loses focus', async () => {
+    const input = await loadOneMessageAndType('stat')
+
+    fireEvent.blur(input)
+    await settle()
+
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(searchFor('stat'))
+  })
+
+  it('narrows the loaded rows in place when the offered field is picked and given a value', async () => {
+    await loadOneMessageAndType('stat')
+
+    fireEvent.click(screen.getByText('value.status'))
+    typeFilter('value.status:open')
+    await settle()
+
+    expect(screen.getByText('p0·1')).toBeInTheDocument()
+    const scanBelowTheLoadedRows = url({ direction: 'back', limit: '100', cursor: cur({ 0: 1 }), filter: 'json_contains', q: 'open', path: 'status' })
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(scanBelowTheLoadedRows)
+  })
+
+  it('text matching no field name is searched at once', async () => {
+    await loadOneMessageAndType('zzz')
+
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(searchFor('zzz'))
   })
 
   it('Enter leaves the plain text alone while no offered field is picked', async () => {
@@ -1206,10 +1247,13 @@ describe('Timeline filter box: plain text that also matches a field name', () =>
     render(<Timeline cluster="prod" topic="orders" />)
     await emit(0, 'match', mk(1, { value: { encoding: 'json', text: '{"user":{"name":"x"}}', schema_id: null, error: null } }))
     await emit(0, 'page_end', { cursor: null, exhausted: true })
-    fireEvent.focus(screen.getByLabelText('filter messages'))
-
+    const input = screen.getByLabelText('filter messages')
+    fireEvent.focus(input)
     typeFilter('user.n')
+    fireEvent.keyDown(input, { key: 'Enter' })
     await settle()
+
+    typeFilter('user.na')
 
     expect(screen.queryByText('p0·1')).not.toBeInTheDocument()
     expect(screen.getAllByTestId('filter-proposal').map((el) => el.textContent)).toEqual(['value.user.name'])
