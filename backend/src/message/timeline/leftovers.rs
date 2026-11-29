@@ -89,13 +89,16 @@ impl Leftovers {
         let a_fetch_is_needed_anyway = windows
             .iter()
             .any(|w| !self.entries.iter().any(|e| sits_at_the_moving_edge(e, w)));
-        let fewest_records_served = if a_fetch_is_needed_anyway { fewest_records_served_beside_a_fetch } else { 0 };
+        let fewest_records_served = if a_fetch_is_needed_anyway {
+            fewest_records_served_beside_a_fetch
+        } else {
+            0
+        };
         let mut served = Served::nothing(&[]);
         for w in windows {
-            let fit = self
-                .entries
-                .iter()
-                .position(|e| sits_at_the_moving_edge(e, w) && e.records.len() >= fewest_records_served);
+            let fit = self.entries.iter().position(|e| {
+                sits_at_the_moving_edge(e, w) && e.records.len() >= fewest_records_served
+            });
             match fit {
                 Some(i) => {
                     let e = self.entries.swap_remove(i);
@@ -209,7 +212,11 @@ mod tests {
             entries: vec![stash(0, 100, 150, &[100, 120, 149])],
         };
         // Next back page wants [50, 150): the region covers its top half.
-        let served = left.serve(Direction::Back, &[window(0, 50, 150), window(1, 50, 150)], 0);
+        let served = left.serve(
+            Direction::Back,
+            &[window(0, 50, 150), window(1, 50, 150)],
+            0,
+        );
         assert_eq!(
             served.windows,
             vec![window(0, 100, 150)],
@@ -254,9 +261,16 @@ mod tests {
             direction: Direction::Back,
             entries: vec![stash(0, 100, 150, &[120, 149])],
         };
-        let served = left.serve(Direction::Back, &[window(0, 50, 150), window(1, 50, 150)], 3);
+        let served = left.serve(
+            Direction::Back,
+            &[window(0, 50, 150), window(1, 50, 150)],
+            3,
+        );
         assert!(served.windows.is_empty());
-        assert_eq!(served.to_fetch, vec![window(0, 50, 150), window(1, 50, 150)]);
+        assert_eq!(
+            served.to_fetch,
+            vec![window(0, 50, 150), window(1, 50, 150)]
+        );
     }
 
     #[test]
@@ -265,7 +279,11 @@ mod tests {
             direction: Direction::Back,
             entries: vec![stash(0, 100, 150, &[110, 120, 149])],
         };
-        let served = left.serve(Direction::Back, &[window(0, 50, 150), window(1, 50, 150)], 3);
+        let served = left.serve(
+            Direction::Back,
+            &[window(0, 50, 150), window(1, 50, 150)],
+            3,
+        );
         assert_eq!(served.windows, vec![window(0, 100, 150)]);
         assert_eq!(served.to_fetch, vec![window(1, 50, 150)]);
     }
@@ -276,8 +294,15 @@ mod tests {
             direction: Direction::Back,
             entries: vec![stash(0, 100, 150, &[120, 149]), stash(1, 100, 150, &[149])],
         };
-        let served = left.serve(Direction::Back, &[window(0, 50, 150), window(1, 50, 150)], 3);
-        assert_eq!(served.windows, vec![window(0, 100, 150), window(1, 100, 150)]);
+        let served = left.serve(
+            Direction::Back,
+            &[window(0, 50, 150), window(1, 50, 150)],
+            3,
+        );
+        assert_eq!(
+            served.windows,
+            vec![window(0, 100, 150), window(1, 100, 150)]
+        );
         assert!(served.to_fetch.is_empty());
     }
 
@@ -289,7 +314,11 @@ mod tests {
             direction: Direction::Back,
             entries: vec![stash(0, 100, 150, &[120])],
         };
-        assert!(left.serve(Direction::Forward, &windows, 0).windows.is_empty());
+        assert!(
+            left.serve(Direction::Forward, &windows, 0)
+                .windows
+                .is_empty()
+        );
         // Right direction, wrong edge (a jump landed elsewhere):
         let left = Leftovers {
             direction: Direction::Back,

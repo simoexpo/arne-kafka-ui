@@ -222,7 +222,8 @@ impl ReadPool {
                 MetadataRequestTopic::default().with_name(Some(topic_name(topic))),
             ]))
             .with_allow_auto_topic_creation(false);
-        self.call_stats.count_direct(&self.cfg.bootstrap, "Metadata");
+        self.call_stats
+            .count_direct(&self.cfg.bootstrap, "Metadata");
         let res = conn.call(req, self.deadline()).await?;
         let mut topology = self.topology.lock().expect("topology lock");
         for b in &res.brokers {
@@ -372,18 +373,25 @@ impl ReadPool {
             .with_isolation_level(READ_COMMITTED)
             .with_session_id(0)
             .with_session_epoch(-1)
-            .with_topics(vec![FetchTopic::default()
-                .with_topic(topic_name(topic))
-                .with_partitions(vec![FetchPartition::default()
-                    .with_partition(partition)
-                    .with_current_leader_epoch(NO_LEADER_EPOCH)
-                    .with_fetch_offset(offset)
-                    .with_log_start_offset(-1)
-                    .with_partition_max_bytes(max_bytes)])]);
+            .with_topics(vec![
+                FetchTopic::default()
+                    .with_topic(topic_name(topic))
+                    .with_partitions(vec![
+                        FetchPartition::default()
+                            .with_partition(partition)
+                            .with_current_leader_epoch(NO_LEADER_EPOCH)
+                            .with_fetch_offset(offset)
+                            .with_log_start_offset(-1)
+                            .with_partition_max_bytes(max_bytes),
+                    ]),
+            ]);
         self.call_stats
             .count_direct(&self.broker_addr(leader), "Fetch");
         let deadline = self.deadline() + Duration::from_millis(max_wait_ms.max(0) as u64);
-        let res = conn.call(req, deadline).await.map_err(|e| (e, Some(leader)))?;
+        let res = conn
+            .call(req, deadline)
+            .await
+            .map_err(|e| (e, Some(leader)))?;
         if let Some(err) = ResponseError::try_from_code(res.error_code) {
             return Err((ReadError::Protocol(err), Some(leader)));
         }
@@ -438,15 +446,22 @@ impl ReadPool {
         let req = ListOffsetsRequest::default()
             .with_replica_id(CONSUMER_REPLICA)
             .with_isolation_level(READ_COMMITTED)
-            .with_topics(vec![ListOffsetsTopic::default()
-                .with_name(topic_name(topic))
-                .with_partitions(vec![ListOffsetsPartition::default()
-                    .with_partition_index(partition)
-                    .with_current_leader_epoch(NO_LEADER_EPOCH)
-                    .with_timestamp(timestamp)])]);
+            .with_topics(vec![
+                ListOffsetsTopic::default()
+                    .with_name(topic_name(topic))
+                    .with_partitions(vec![
+                        ListOffsetsPartition::default()
+                            .with_partition_index(partition)
+                            .with_current_leader_epoch(NO_LEADER_EPOCH)
+                            .with_timestamp(timestamp),
+                    ]),
+            ]);
         self.call_stats
             .count_direct(&self.broker_addr(leader), "ListOffsets");
-        let res = conn.call(req, self.deadline()).await.map_err(|e| (e, Some(leader)))?;
+        let res = conn
+            .call(req, self.deadline())
+            .await
+            .map_err(|e| (e, Some(leader)))?;
         let p = res
             .topics
             .iter()
@@ -535,8 +550,7 @@ mod tests {
         MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
     };
     use kafka_protocol::messages::{
-        ApiKey, ApiVersionsResponse, FetchResponse, MetadataResponse, RequestHeader,
-        ResponseHeader,
+        ApiKey, ApiVersionsResponse, FetchResponse, MetadataResponse, RequestHeader, ResponseHeader,
     };
     use kafka_protocol::protocol::{Encodable, decode_request_header_from_buffer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -558,7 +572,10 @@ mod tests {
         let mut buf = BytesMut::new();
         ResponseHeader::default()
             .with_correlation_id(header.correlation_id)
-            .encode(&mut buf, api.response_header_version(header.request_api_version))
+            .encode(
+                &mut buf,
+                api.response_header_version(header.request_api_version),
+            )
             .unwrap();
         body.encode(&mut buf, header.request_api_version).unwrap();
         let mut out = BytesMut::new();
@@ -676,7 +693,11 @@ mod tests {
 
         let after_close = pool.fetch(TOPIC, 0, 0, 1 << 20, 0).await;
         assert!(after_close.is_ok(), "{after_close:?}");
-        assert_eq!(pool.connections_opened(), opened + 1, "exactly one reconnect");
+        assert_eq!(
+            pool.connections_opened(),
+            opened + 1,
+            "exactly one reconnect"
+        );
     }
 
     #[tokio::test]
@@ -690,11 +711,19 @@ mod tests {
         stalled.store(true, Ordering::SeqCst);
         let err = pool.fetch(TOPIC, 0, 0, 1 << 20, 0).await.unwrap_err();
         assert!(matches!(err, ReadError::Timeout(_)), "{err:?}");
-        assert_eq!(pool.connections_opened(), opened + 1, "one reconnect, then the error surfaces");
+        assert_eq!(
+            pool.connections_opened(),
+            opened + 1,
+            "one reconnect, then the error surfaces"
+        );
 
         stalled.store(false, Ordering::SeqCst);
         pool.fetch(TOPIC, 0, 0, 1 << 20, 0).await.unwrap();
-        assert_eq!(pool.connections_opened(), opened + 2, "the poisoned connection is not reused");
+        assert_eq!(
+            pool.connections_opened(),
+            opened + 2,
+            "the poisoned connection is not reused"
+        );
     }
 
     #[test]

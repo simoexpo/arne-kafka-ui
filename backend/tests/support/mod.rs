@@ -283,7 +283,10 @@ pub fn state_editable(bootstrap: &str) -> AppState {
 /// A cluster that opted into exactly the given actions.
 pub fn state_allowing(bootstrap: &str, reset_offsets: bool, publish: bool) -> AppState {
     let mut cfg = cluster_cfg("test", bootstrap);
-    cfg.actions = arne::config::ActionsConfig { reset_offsets, publish };
+    cfg.actions = arne::config::ActionsConfig {
+        reset_offsets,
+        publish,
+    };
     AppState {
         registry: Arc::new(ClusterRegistry::from_config(vec![cfg]).unwrap()),
         limits: Arc::new(Limits::default()),
@@ -292,8 +295,12 @@ pub fn state_allowing(bootstrap: &str, reset_offsets: bool, publish: bool) -> Ap
 
 pub fn state_editable_with_registry(bootstrap: &str, registry_url: Option<&str>) -> AppState {
     let mut cfg = cluster_cfg("test", bootstrap);
-    cfg.actions = arne::config::ActionsConfig { reset_offsets: true, publish: true };
-    cfg.schema_registry = registry_url.map(|url| arne::config::SchemaRegistryConfig { url: url.into() });
+    cfg.actions = arne::config::ActionsConfig {
+        reset_offsets: true,
+        publish: true,
+    };
+    cfg.schema_registry =
+        registry_url.map(|url| arne::config::SchemaRegistryConfig { url: url.into() });
     AppState {
         registry: Arc::new(ClusterRegistry::from_config(vec![cfg]).unwrap()),
         limits: Arc::new(Limits::default()),
@@ -654,7 +661,11 @@ pub async fn produce_at_many(
     }
 }
 
-pub async fn produce_at_many_at_once(bootstrap: &str, topic: &str, records: &[(i32, String, String, i64)]) {
+pub async fn produce_at_many_at_once(
+    bootstrap: &str,
+    topic: &str,
+    records: &[(i32, String, String, i64)],
+) {
     let producer: FutureProducer = client(bootstrap).create().unwrap();
     let deliveries = records.iter().map(|(partition, key, value, ts_ms)| {
         producer.send(
@@ -825,7 +836,9 @@ pub async fn produce_aborted_then_committed(
             .await
             .unwrap();
     }
-    producer.commit_transaction(Duration::from_secs(10)).unwrap();
+    producer
+        .commit_transaction(Duration::from_secs(10))
+        .unwrap();
     (aborted, committed)
 }
 

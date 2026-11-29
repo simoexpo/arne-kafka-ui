@@ -47,9 +47,9 @@ fn is_streams_internal_topic(name: &str, groups: &std::collections::HashSet<&str
                 || name.contains("-SUBSCRIPTION-RESPONSE-")));
     streams_suffix
         && (has_operator_fingerprint(name)
-            || groups
-                .iter()
-                .any(|g| name.len() > g.len() && name.starts_with(g) && name.as_bytes()[g.len()] == b'-'))
+            || groups.iter().any(|g| {
+                name.len() > g.len() && name.starts_with(g) && name.as_bytes()[g.len()] == b'-'
+            }))
 }
 
 fn has_operator_fingerprint(name: &str) -> bool {
@@ -118,7 +118,8 @@ fn list_topics_blocking(handle: &ClusterHandle) -> Result<TopicList, ApiError> {
                     .map(|p| p.isr().len())
                     .min()
                     .unwrap_or(0) as i32,
-                internal: is_internal_topic(t.name()) || is_streams_internal_topic(t.name(), &groups),
+                internal: is_internal_topic(t.name())
+                    || is_streams_internal_topic(t.name(), &groups),
             });
         }
         topics.sort_by(|a, b| a.name.cmp(&b.name));
@@ -464,8 +465,16 @@ fn fresh_and_missing_heads(
     heads
 }
 
-fn oldest_sample_backing(oldest_fresh_sample: Option<i64>, fetched_at: Option<i64>, now: i64) -> i64 {
-    [oldest_fresh_sample, fetched_at].into_iter().flatten().min().unwrap_or(now)
+fn oldest_sample_backing(
+    oldest_fresh_sample: Option<i64>,
+    fetched_at: Option<i64>,
+    now: i64,
+) -> i64 {
+    [oldest_fresh_sample, fetched_at]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(now)
 }
 
 /// A view over the cluster's shared watermark cache, scoped to one request.
@@ -524,7 +533,12 @@ impl<'a> Watermarks<'a> {
             fresh,
             missing,
             oldest_fresh_sample,
-        } = fresh_and_missing_heads(wanted, |key| self.handle.watermarks.get(key), self.ttl_ms, now);
+        } = fresh_and_missing_heads(
+            wanted,
+            |key| self.handle.watermarks.get(key),
+            self.ttl_ms,
+            now,
+        );
         self.validated.extend(fresh);
         if missing.is_empty() {
             return Ok(oldest_sample_backing(oldest_fresh_sample, None, now));
@@ -554,7 +568,11 @@ impl<'a> Watermarks<'a> {
         }
         // One lock, one sweep — not one per partition.
         self.handle.watermarks.insert_many(fetched, fetched_at);
-        Ok(oldest_sample_backing(oldest_fresh_sample, Some(fetched_at), now))
+        Ok(oldest_sample_backing(
+            oldest_fresh_sample,
+            Some(fetched_at),
+            now,
+        ))
     }
 
     pub fn get(&self, topic: &str, partition: i32) -> Option<i64> {
@@ -1355,7 +1373,11 @@ pub async fn topic_consumers(
             .iter()
             .filter(|g| is_asked(asked, &g.state))
             .collect();
-        let not_running_groups_on_cluster = roster.groups.iter().filter(|g| !is_running(&g.state)).count();
+        let not_running_groups_on_cluster = roster
+            .groups
+            .iter()
+            .filter(|g| !is_running(&g.state))
+            .count();
         let mut groups = Vec::new();
         let mut unchecked = Vec::new();
         let mut oldest_served: Option<i64> = None;
@@ -1593,9 +1615,13 @@ pub async fn reset_preview(
             )));
         }
         partitions.sort();
-        let wanted: Vec<(String, i32)> = partitions.iter().map(|(t, p, _)| (t.clone(), *p)).collect();
+        let wanted: Vec<(String, i32)> =
+            partitions.iter().map(|(t, p, _)| (t.clone(), *p)).collect();
         let targets = match target {
-            ResetTarget::Committed => partitions.iter().map(|(t, p, o)| ((t.clone(), *p), *o)).collect(),
+            ResetTarget::Committed => partitions
+                .iter()
+                .map(|(t, p, o)| ((t.clone(), *p), *o))
+                .collect(),
             moved => reset_targets(&handle, &wanted, moved)?,
         };
         let rows = partitions
@@ -1634,11 +1660,13 @@ fn offsets_for(
     wanted: &[(String, i32)],
     spec: ffi::OffsetSpec,
 ) -> Result<OffsetsByPartition, ApiError> {
-    Ok(ffi::list_offsets_blocking(handle, wanted, spec, ADMIN_TIMEOUT)?
-        .into_iter()
-        .filter(|p| p.error.is_none())
-        .map(|p| ((p.topic, p.partition), p.offset))
-        .collect())
+    Ok(
+        ffi::list_offsets_blocking(handle, wanted, spec, ADMIN_TIMEOUT)?
+            .into_iter()
+            .filter(|p| p.error.is_none())
+            .map(|p| ((p.topic, p.partition), p.offset))
+            .collect(),
+    )
 }
 
 fn reset_targets(
@@ -1661,10 +1689,7 @@ fn reset_targets(
             let at = offsets_for(handle, wanted, ffi::OffsetSpec::Timestamp(ts))?;
             let hi = offsets_for(handle, wanted, ffi::OffsetSpec::Latest)?;
             at.into_iter()
-                .filter_map(|(key, at)| {
-                    hi.get(&key)
-                        .map(|&hi| (key, if at < 0 { hi } else { at }))
-                })
+                .filter_map(|(key, at)| hi.get(&key).map(|&hi| (key, if at < 0 { hi } else { at })))
                 .collect()
         }
     })
@@ -1675,7 +1700,11 @@ fn reset_targets(
 /// exactly what this must catch.
 fn reset_blocker(handle: &ClusterHandle, group: &str) -> Result<Option<ApiError>, ApiError> {
     if !handle.config.actions.reset_offsets {
-        return Ok(Some(ApiError::action_disabled(&handle.name, "resetting offsets", "reset_offsets")));
+        return Ok(Some(ApiError::action_disabled(
+            &handle.name,
+            "resetting offsets",
+            "reset_offsets",
+        )));
     }
     let members = ffi::describe_consumer_group_blocking(handle, group, ADMIN_TIMEOUT)?
         .map_or(0, |d| d.members.len());
@@ -1723,9 +1752,18 @@ mod tests {
     #[test]
     fn the_half_asked_is_read_from_the_request_and_all_groups_when_unsaid() {
         assert_eq!(groups_asked_from(None).unwrap(), GroupsAsked::All);
-        assert_eq!(groups_asked_from(Some("running")).unwrap(), GroupsAsked::Running);
-        assert_eq!(groups_asked_from(Some("not_running")).unwrap(), GroupsAsked::NotRunning);
-        assert_eq!(groups_asked_from(Some("sleeping")).unwrap_err().code, "bad_request");
+        assert_eq!(
+            groups_asked_from(Some("running")).unwrap(),
+            GroupsAsked::Running
+        );
+        assert_eq!(
+            groups_asked_from(Some("not_running")).unwrap(),
+            GroupsAsked::NotRunning
+        );
+        assert_eq!(
+            groups_asked_from(Some("sleeping")).unwrap_err().code,
+            "bad_request"
+        );
     }
 
     #[test]
@@ -1735,7 +1773,12 @@ mod tests {
             assert!(!is_asked(GroupsAsked::Running, stopped), "{stopped}");
             assert!(is_asked(GroupsAsked::All, stopped), "{stopped}");
         }
-        for live in ["Stable", "PreparingRebalance", "CompletingRebalance", "Unknown"] {
+        for live in [
+            "Stable",
+            "PreparingRebalance",
+            "CompletingRebalance",
+            "Unknown",
+        ] {
             assert!(is_asked(GroupsAsked::Running, live), "{live}");
             assert!(!is_asked(GroupsAsked::NotRunning, live), "{live}");
             assert!(is_asked(GroupsAsked::All, live), "{live}");
@@ -1746,7 +1789,9 @@ mod tests {
         (topic.to_string(), partition)
     }
 
-    fn cached_heads(entries: &[((String, i32), i64, i64)]) -> impl Fn(&(String, i32)) -> Option<Stamped<i64>> + '_ {
+    fn cached_heads(
+        entries: &[((String, i32), i64, i64)],
+    ) -> impl Fn(&(String, i32)) -> Option<Stamped<i64>> + '_ {
         move |key| {
             entries
                 .iter()
@@ -1758,7 +1803,10 @@ mod tests {
     #[test]
     fn a_cached_head_younger_than_the_ttl_is_served_and_an_older_one_is_fetched() {
         let wanted = [head("orders", 0), head("orders", 1)];
-        let cache = [(head("orders", 0), 500, 9_000), (head("orders", 1), 700, 1_000)];
+        let cache = [
+            (head("orders", 0), 500, 9_000),
+            (head("orders", 1), 700, 1_000),
+        ];
 
         let sorted = fresh_and_missing_heads(&wanted, cached_heads(&cache), 5_000, 10_000);
 
@@ -1778,7 +1826,8 @@ mod tests {
 
     #[test]
     fn a_head_never_cached_is_fetched() {
-        let sorted = fresh_and_missing_heads(&[head("orders", 0)], cached_heads(&[]), 5_000, 10_000);
+        let sorted =
+            fresh_and_missing_heads(&[head("orders", 0)], cached_heads(&[]), 5_000, 10_000);
 
         assert!(sorted.fresh.is_empty());
         assert_eq!(sorted.missing, vec![head("orders", 0)]);
@@ -1798,7 +1847,10 @@ mod tests {
     #[test]
     fn the_oldest_sample_among_the_served_heads_is_reported() {
         let wanted = [head("orders", 0), head("orders", 1)];
-        let cache = [(head("orders", 0), 500, 9_000), (head("orders", 1), 700, 8_000)];
+        let cache = [
+            (head("orders", 0), 500, 9_000),
+            (head("orders", 1), 700, 8_000),
+        ];
 
         let sorted = fresh_and_missing_heads(&wanted, cached_heads(&cache), 5_000, 10_000);
 
@@ -1807,7 +1859,10 @@ mod tests {
 
     #[test]
     fn values_are_only_as_old_as_the_oldest_of_cache_and_fetch() {
-        assert_eq!(oldest_sample_backing(Some(8_000), Some(10_000), 10_500), 8_000);
+        assert_eq!(
+            oldest_sample_backing(Some(8_000), Some(10_000), 10_500),
+            8_000
+        );
         assert_eq!(oldest_sample_backing(None, Some(10_000), 10_500), 10_000);
         assert_eq!(oldest_sample_backing(Some(8_000), None, 10_500), 8_000);
         assert_eq!(oldest_sample_backing(None, None, 10_500), 10_500);
@@ -1823,19 +1878,49 @@ mod tests {
     fn streams_internal_topics_need_the_operator_fingerprint_or_the_application_group() {
         let groups: std::collections::HashSet<&str> = ["shop-stream", "crm"].into_iter().collect();
         // auto-generated operator names, group or not
-        assert!(is_streams_internal_topic("x-KSTREAM-REDUCE-STATE-STORE-0000000003-changelog", &groups));
-        assert!(is_streams_internal_topic("x-KTABLE-SUPPRESS-STATE-STORE-0000000006-changelog", &groups));
-        assert!(is_streams_internal_topic("x-KSTREAM-KEY-SELECT-0000000012-repartition", &groups));
-        assert!(is_streams_internal_topic("x-KTABLE-FK-JOIN-SUBSCRIPTION-REGISTRATION-0000000005-topic", &groups));
-        assert!(is_streams_internal_topic("x-KTABLE-FK-JOIN-SUBSCRIPTION-RESPONSE-0000000009-topic", &groups));
+        assert!(is_streams_internal_topic(
+            "x-KSTREAM-REDUCE-STATE-STORE-0000000003-changelog",
+            &groups
+        ));
+        assert!(is_streams_internal_topic(
+            "x-KTABLE-SUPPRESS-STATE-STORE-0000000006-changelog",
+            &groups
+        ));
+        assert!(is_streams_internal_topic(
+            "x-KSTREAM-KEY-SELECT-0000000012-repartition",
+            &groups
+        ));
+        assert!(is_streams_internal_topic(
+            "x-KTABLE-FK-JOIN-SUBSCRIPTION-REGISTRATION-0000000005-topic",
+            &groups
+        ));
+        assert!(is_streams_internal_topic(
+            "x-KTABLE-FK-JOIN-SUBSCRIPTION-RESPONSE-0000000009-topic",
+            &groups
+        ));
         // user-named stores: only with the application's group present
-        assert!(is_streams_internal_topic("shop-stream-billing-changelog", &groups));
-        assert!(is_streams_internal_topic("shop-stream-billing-repartition", &groups));
-        assert!(!is_streams_internal_topic("product-stream-billing-changelog", &groups));
+        assert!(is_streams_internal_topic(
+            "shop-stream-billing-changelog",
+            &groups
+        ));
+        assert!(is_streams_internal_topic(
+            "shop-stream-billing-repartition",
+            &groups
+        ));
+        assert!(!is_streams_internal_topic(
+            "product-stream-billing-changelog",
+            &groups
+        ));
         // the group must be a whole prefix segment, and the suffix is required
-        assert!(!is_streams_internal_topic("crmabc-store-changelog", &groups));
+        assert!(!is_streams_internal_topic(
+            "crmabc-store-changelog",
+            &groups
+        ));
         assert!(!is_streams_internal_topic("crm-invoices", &groups));
-        assert!(!is_streams_internal_topic("crm-KSTREAM-AGGREGATE-STATE-STORE-0000000001", &groups));
+        assert!(!is_streams_internal_topic(
+            "crm-KSTREAM-AGGREGATE-STATE-STORE-0000000001",
+            &groups
+        ));
         // a human topic that merely ends like one
         assert!(!is_streams_internal_topic("orders-changelog", &groups));
         assert!(!is_streams_internal_topic("x-KSTREAM-changelog", &groups));

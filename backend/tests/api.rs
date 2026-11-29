@@ -280,8 +280,14 @@ async fn group_detail_reports_what_the_key_may_do_on_the_group() {
         .iter()
         .map(|o| o.as_str().unwrap())
         .collect();
-    assert!(ops.contains(&"READ"), "a super user may read the group: {ops:?}");
-    assert!(ops.contains(&"DESCRIBE"), "a super user may describe the group: {ops:?}");
+    assert!(
+        ops.contains(&"READ"),
+        "a super user may read the group: {ops:?}"
+    );
+    assert!(
+        ops.contains(&"DESCRIBE"),
+        "a super user may describe the group: {ops:?}"
+    );
 }
 
 #[tokio::test]
@@ -740,7 +746,10 @@ async fn topic_consumers_answers_running_and_stopped_groups_separately() {
         if body["state"] == "Stable" {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "live consumer never joined");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "live consumer never joined"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     let ids = |body: &serde_json::Value| -> Vec<String> {
@@ -778,7 +787,9 @@ async fn topic_consumers_answers_running_and_stopped_groups_separately() {
     assert_eq!(status, 200);
     assert!(ids(&not_running).contains(&"split-stopped".to_string()));
     assert!(!ids(&not_running).contains(&"split-live".to_string()));
-    assert!(not_running["roster_as_of"].as_i64().unwrap() >= running["roster_as_of"].as_i64().unwrap());
+    assert!(
+        not_running["roster_as_of"].as_i64().unwrap() >= running["roster_as_of"].as_i64().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -1767,14 +1778,21 @@ async fn overview_reports_what_the_configured_key_may_do_on_the_cluster() {
     let (status, body) = get_json(app(state), "/api/clusters/test/overview").await;
     assert_eq!(status, 200);
     let access = &body["access"];
-    assert_eq!(access["username"], serde_json::Value::Null, "no SASL configured: {access}");
+    assert_eq!(
+        access["username"],
+        serde_json::Value::Null,
+        "no SASL configured: {access}"
+    );
     let ops: Vec<&str> = access["operations"]
         .as_array()
         .unwrap_or_else(|| panic!("operations reported by the broker's authorizer: {access}"))
         .iter()
         .map(|o| o.as_str().unwrap())
         .collect();
-    assert!(ops.contains(&"DESCRIBE"), "a super user may describe: {ops:?}");
+    assert!(
+        ops.contains(&"DESCRIBE"),
+        "a super user may describe: {ops:?}"
+    );
     assert!(ops.contains(&"ALTER"), "a super user may alter: {ops:?}");
 }
 
@@ -1784,7 +1802,10 @@ async fn overview_names_the_configured_bootstrap_servers() {
     let state = state_for(&bootstrap, vec![]);
     let (status, body) = get_json(app(state), "/api/clusters/test/overview").await;
     assert_eq!(status, 200);
-    assert_eq!(body["bootstrap"], bootstrap, "the address Arne was configured with: {body}");
+    assert_eq!(
+        body["bootstrap"], bootstrap,
+        "the address Arne was configured with: {body}"
+    );
 }
 
 #[tokio::test]
@@ -1811,11 +1832,22 @@ async fn clusters_endpoint_states_whether_each_cluster_accepts_edits_and_how_to_
     );
     assert_eq!(clusters[0]["bootstrap"], bootstrap);
     assert_eq!(clusters[0]["sasl"], json!(null));
-    assert_eq!(clusters[1]["actions"], json!({ "reset_offsets": true, "publish": false }), "opted in: {}", clusters[1]);
+    assert_eq!(
+        clusters[1]["actions"],
+        json!({ "reset_offsets": true, "publish": false }),
+        "opted in: {}",
+        clusters[1]
+    );
     // Enough to write a client.properties by hand; the credentials stay
     // placeholders for the user to fill in, so neither half is reported.
-    assert_eq!(clusters[2]["sasl"], json!({ "mechanism": "SCRAM-SHA-512", "tls": true }));
-    assert!(!body.to_string().contains("s3cret"), "password leaked: {body}");
+    assert_eq!(
+        clusters[2]["sasl"],
+        json!({ "mechanism": "SCRAM-SHA-512", "tls": true })
+    );
+    assert!(
+        !body.to_string().contains("s3cret"),
+        "password leaked: {body}"
+    );
 }
 
 /// A Streams application's changelog is internal only while its group (the
@@ -1826,17 +1858,29 @@ async fn topics_inventory_hides_kafka_streams_bookkeeping_behind_its_application
     committed_group(&bootstrap, "ks-input", "ks-app").await;
     create_topic(&bootstrap, "ks-app-store-changelog", 1).await;
     create_topic(&bootstrap, "nobody-store-changelog", 1).await;
-    create_topic(&bootstrap, "gone-KSTREAM-REDUCE-STATE-STORE-0000000003-changelog", 1).await;
+    create_topic(
+        &bootstrap,
+        "gone-KSTREAM-REDUCE-STATE-STORE-0000000003-changelog",
+        1,
+    )
+    .await;
     let state = state_for(&bootstrap, vec![]);
     let (status, body) = get_json(app(state), "/api/clusters/test/topics").await;
     assert_eq!(status, 200);
     let internal = |name: &str| {
-        body["topics"].as_array().unwrap().iter().find(|t| t["name"] == name).expect(name)["internal"]
+        body["topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .expect(name)["internal"]
             .as_bool()
             .unwrap()
     };
     assert!(internal("ks-app-store-changelog"), "{body}");
-    assert!(internal("gone-KSTREAM-REDUCE-STATE-STORE-0000000003-changelog"));
+    assert!(internal(
+        "gone-KSTREAM-REDUCE-STATE-STORE-0000000003-changelog"
+    ));
     assert!(!internal("nobody-store-changelog"));
     assert!(!internal("ks-input"));
 }
@@ -1848,10 +1892,19 @@ async fn each_action_is_its_own_opt_in() {
     committed_group(&bootstrap, "split-topic", "split-group").await;
 
     let resets_only = state_allowing(&bootstrap, true, false);
-    let (status, check) =
-        get_json(app(resets_only.clone()), "/api/clusters/test/topics/split-topic/publish-check").await;
+    let (status, check) = get_json(
+        app(resets_only.clone()),
+        "/api/clusters/test/topics/split-topic/publish-check",
+    )
+    .await;
     assert_eq!(status, 200, "{check}");
-    assert!(check["blocked"].as_str().unwrap().contains("actions.publish"), "{check}");
+    assert!(
+        check["blocked"]
+            .as_str()
+            .unwrap()
+            .contains("actions.publish"),
+        "{check}"
+    );
     let (status, body) = post_json(
         app(resets_only.clone()),
         "/api/clusters/test/topics/split-topic/publish",
@@ -1876,7 +1929,13 @@ async fn each_action_is_its_own_opt_in() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert!(body["blocked"].as_str().unwrap().contains("actions.reset_offsets"), "{body}");
+    assert!(
+        body["blocked"]
+            .as_str()
+            .unwrap()
+            .contains("actions.reset_offsets"),
+        "{body}"
+    );
     let (status, body) = post_json(
         app(publish_only),
         "/api/clusters/test/groups/split-group/reset",
@@ -1907,8 +1966,12 @@ async fn reset_preview_shows_each_partition_moving_from_committed_to_the_target(
     let preview = |body: serde_json::Value| {
         let state = state.clone();
         async move {
-            let (status, body) =
-                post_json(app(state), "/api/clusters/test/groups/reset-preview/reset-preview", body).await;
+            let (status, body) = post_json(
+                app(state),
+                "/api/clusters/test/groups/reset-preview/reset-preview",
+                body,
+            )
+            .await;
             assert_eq!(status, 200, "{body}");
             body
         }
@@ -1925,17 +1988,26 @@ async fn reset_preview_shows_each_partition_moving_from_committed_to_the_target(
     let body = preview(json!({ "to": "earliest" })).await;
     assert_eq!(targets(&body), [0, 0]);
     assert!(
-        body["blocked"].as_str().unwrap().contains("actions.reset_offsets"),
+        body["blocked"]
+            .as_str()
+            .unwrap()
+            .contains("actions.reset_offsets"),
         "a cluster that did not opt in says so: {body}"
     );
     assert_eq!(targets(&preview(json!({ "to": "latest" })).await), [3, 3]);
-    assert_eq!(targets(&preview(json!({ "to": "offset", "offset": 2 })).await), [2, 2]);
+    assert_eq!(
+        targets(&preview(json!({ "to": "offset", "offset": 2 })).await),
+        [2, 2]
+    );
     assert_eq!(
         targets(&preview(json!({ "to": "offset", "offset": 100 })).await),
         [3, 3],
         "an offset past the end is clamped to it"
     );
-    assert_eq!(targets(&preview(json!({ "to": "timestamp", "timestamp_ms": 2_000 })).await), [1, 1]);
+    assert_eq!(
+        targets(&preview(json!({ "to": "timestamp", "timestamp_ms": 2_000 })).await),
+        [1, 1]
+    );
     assert_eq!(
         targets(&preview(json!({ "to": "timestamp", "timestamp_ms": 9_000 })).await),
         [3, 3],
@@ -1945,7 +2017,10 @@ async fn reset_preview_shows_each_partition_moving_from_committed_to_the_target(
     // targets by hand, distinct from "latest" once the topic moved on.
     produce_at(&bootstrap, "reset-preview-topic", 0, "k", "v", 9_000).await;
     assert_eq!(targets(&preview(json!({ "to": "latest" })).await), [4, 3]);
-    assert_eq!(targets(&preview(json!({ "to": "committed" })).await), [3, 3]);
+    assert_eq!(
+        targets(&preview(json!({ "to": "committed" })).await),
+        [3, 3]
+    );
 }
 
 #[tokio::test]
@@ -1963,7 +2038,11 @@ async fn reset_is_refused_on_a_cluster_that_did_not_opt_in() {
     assert_eq!(body["code"], "edits_disabled", "{body}");
     let (_, detail) = get_json(app(state), "/api/clusters/test/groups/reset-ro").await;
     assert!(
-        detail["partitions"].as_array().unwrap().iter().all(|p| p["committed_offset"] == 3),
+        detail["partitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["committed_offset"] == 3),
         "nothing moved: {detail}"
     );
 }
@@ -1981,7 +2060,10 @@ async fn reset_is_refused_while_the_group_has_live_members() {
         if body["state"] == "Stable" {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "reset-live never became stable: {body}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reset-live never became stable: {body}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     let (status, body) = post_json(
@@ -2002,7 +2084,13 @@ async fn reset_moves_an_empty_groups_committed_offsets_and_the_page_shows_them()
     // The page was open before the reset: what it shows afterwards must be
     // the new offsets, not a cached reading from before.
     let (_, before) = get_json(app(state.clone()), "/api/clusters/test/groups/reset-group").await;
-    assert!(before["partitions"].as_array().unwrap().iter().all(|p| p["committed_offset"] == 3));
+    assert!(
+        before["partitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["committed_offset"] == 3)
+    );
     let (status, body) = post_json(
         app(state.clone()),
         "/api/clusters/test/groups/reset-group/reset",
@@ -2019,7 +2107,12 @@ async fn reset_moves_an_empty_groups_committed_offsets_and_the_page_shows_them()
         .as_array()
         .unwrap()
         .iter()
-        .map(|p| (p["partition"].as_i64().unwrap(), p["committed_offset"].as_i64().unwrap()))
+        .map(|p| {
+            (
+                p["partition"].as_i64().unwrap(),
+                p["committed_offset"].as_i64().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(committed.get(&0), Some(&1), "{after}");
     assert_eq!(committed.get(&1), Some(&0), "{after}");
@@ -2073,10 +2166,19 @@ async fn publish_is_refused_on_a_cluster_that_did_not_opt_in() {
     let bootstrap = start_kafka().await;
     create_topic(&bootstrap, "publish-ro-topic", 1).await;
     let state = state_for(&bootstrap, vec![]);
-    let (status, check) =
-        get_json(app(state.clone()), "/api/clusters/test/topics/publish-ro-topic/publish-check").await;
+    let (status, check) = get_json(
+        app(state.clone()),
+        "/api/clusters/test/topics/publish-ro-topic/publish-check",
+    )
+    .await;
     assert_eq!(status, 200, "{check}");
-    assert!(check["blocked"].as_str().unwrap().contains("actions.publish"), "{check}");
+    assert!(
+        check["blocked"]
+            .as_str()
+            .unwrap()
+            .contains("actions.publish"),
+        "{check}"
+    );
     let (status, body) = post_json(
         app(state),
         "/api/clusters/test/topics/publish-ro-topic/publish",
@@ -2092,8 +2194,11 @@ async fn publish_writes_each_message_where_asked_and_the_timeline_reads_them_bac
     let bootstrap = start_kafka().await;
     create_topic(&bootstrap, "publish-topic", 2).await;
     let state = state_editable(&bootstrap);
-    let (status, check) =
-        get_json(app(state.clone()), "/api/clusters/test/topics/publish-topic/publish-check").await;
+    let (status, check) = get_json(
+        app(state.clone()),
+        "/api/clusters/test/topics/publish-topic/publish-check",
+    )
+    .await;
     assert_eq!(status, 200, "{check}");
     assert_eq!(check["blocked"], serde_json::Value::Null, "{check}");
     let (status, body) = post_json(
@@ -2118,15 +2223,23 @@ async fn publish_writes_each_message_where_asked_and_the_timeline_reads_them_bac
         50,
     )
     .await;
-    let mut matches: Vec<&serde_json::Value> =
-        events.iter().filter(|(n, _)| n == "match").map(|(_, v)| v).collect();
+    let mut matches: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|(n, _)| n == "match")
+        .map(|(_, v)| v)
+        .collect();
     matches.sort_by_key(|m| m["offset"].as_i64());
     assert_eq!(matches.len(), 2, "events: {events:?}");
     assert_eq!(matches[0]["key"]["text"], "k1", "{}", matches[0]);
     assert_eq!(matches[0]["value"]["text"], "{\"n\":1}", "{}", matches[0]);
     assert_eq!(matches[0]["headers"][0]["key"], "source");
     assert_eq!(matches[0]["headers"][0]["value"], "arne");
-    assert_eq!(matches[1]["value"], serde_json::Value::Null, "a tombstone: {}", matches[1]);
+    assert_eq!(
+        matches[1]["value"],
+        serde_json::Value::Null,
+        "a tombstone: {}",
+        matches[1]
+    );
 }
 
 fn java_client_partition(key: &[u8], partitions: u32) -> u32 {
@@ -2156,7 +2269,11 @@ fn librdkafka_partition(key: &[u8], partitions: u32) -> u32 {
     for byte in key {
         crc ^= u32::from(*byte);
         for _ in 0..8 {
-            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc % partitions
@@ -2164,26 +2281,47 @@ fn librdkafka_partition(key: &[u8], partitions: u32) -> u32 {
 
 #[test]
 fn the_reference_partitioners_match_their_published_vectors() {
-    assert_eq!(java_client_partition(b"21", u32::MAX), 0x7fff_ffff & (-973_932_308_i32 as u32));
-    assert_eq!(java_client_partition(b"foobar", u32::MAX), 0x7fff_ffff & (-790_332_482_i32 as u32));
+    assert_eq!(
+        java_client_partition(b"21", u32::MAX),
+        0x7fff_ffff & (-973_932_308_i32 as u32)
+    );
+    assert_eq!(
+        java_client_partition(b"foobar", u32::MAX),
+        0x7fff_ffff & (-790_332_482_i32 as u32)
+    );
     assert_eq!(librdkafka_partition(b"123456789", u32::MAX), 0xcbf4_3926);
 }
 
-async fn partitions_keys_land_on(state: &arne::state::AppState, topic: &str, partitioner: Option<&str>, keys: &[String]) -> Vec<u32> {
-    let messages: Vec<serde_json::Value> =
-        keys.iter().map(|key| json!({ "key": key, "value": "v", "headers": [] })).collect();
+async fn partitions_keys_land_on(
+    state: &arne::state::AppState,
+    topic: &str,
+    partitioner: Option<&str>,
+    keys: &[String],
+) -> Vec<u32> {
+    let messages: Vec<serde_json::Value> = keys
+        .iter()
+        .map(|key| json!({ "key": key, "value": "v", "headers": [] }))
+        .collect();
     let mut request = json!({ "messages": messages });
     if let Some(partitioner) = partitioner {
         request["partitioner"] = json!(partitioner);
     }
-    let (status, body) =
-        post_json(app(state.clone()), &format!("/api/clusters/test/topics/{topic}/publish"), request).await;
+    let (status, body) = post_json(
+        app(state.clone()),
+        &format!("/api/clusters/test/topics/{topic}/publish"),
+        request,
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
     body["published"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|published| published["partition"].as_u64().unwrap_or_else(|| panic!("{body}")) as u32)
+        .map(|published| {
+            published["partition"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{body}")) as u32
+        })
         .collect()
 }
 
@@ -2193,13 +2331,29 @@ async fn publish_places_keyed_messages_as_the_chosen_client_would_and_as_java_by
     create_topic(&bootstrap, "publish-partitioner-topic", 12).await;
     let state = state_editable(&bootstrap);
     let keys: Vec<String> = (0..16).map(|n| format!("order-{n}")).collect();
-    let as_java: Vec<u32> = keys.iter().map(|key| java_client_partition(key.as_bytes(), 12)).collect();
-    let as_librdkafka: Vec<u32> = keys.iter().map(|key| librdkafka_partition(key.as_bytes(), 12)).collect();
-    assert_ne!(as_java, as_librdkafka, "the keys must tell the two strategies apart");
+    let as_java: Vec<u32> = keys
+        .iter()
+        .map(|key| java_client_partition(key.as_bytes(), 12))
+        .collect();
+    let as_librdkafka: Vec<u32> = keys
+        .iter()
+        .map(|key| librdkafka_partition(key.as_bytes(), 12))
+        .collect();
+    assert_ne!(
+        as_java, as_librdkafka,
+        "the keys must tell the two strategies apart"
+    );
 
     let topic = "publish-partitioner-topic";
-    assert_eq!(partitions_keys_land_on(&state, topic, None, &keys).await, as_java, "no choice means java");
-    assert_eq!(partitions_keys_land_on(&state, topic, Some("java"), &keys).await, as_java);
+    assert_eq!(
+        partitions_keys_land_on(&state, topic, None, &keys).await,
+        as_java,
+        "no choice means java"
+    );
+    assert_eq!(
+        partitions_keys_land_on(&state, topic, Some("java"), &keys).await,
+        as_java
+    );
     let (status, body) = post_json(
         app(state.clone()),
         &format!("/api/clusters/test/topics/{topic}/publish"),
@@ -2207,8 +2361,14 @@ async fn publish_places_keyed_messages_as_the_chosen_client_would_and_as_java_by
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["published"][0]["partition"], as_java[0], "null means java: {body}");
-    assert_eq!(partitions_keys_land_on(&state, topic, Some("librdkafka"), &keys).await, as_librdkafka);
+    assert_eq!(
+        body["published"][0]["partition"], as_java[0],
+        "null means java: {body}"
+    );
+    assert_eq!(
+        partitions_keys_land_on(&state, topic, Some("librdkafka"), &keys).await,
+        as_librdkafka
+    );
 }
 
 #[tokio::test]
@@ -2223,7 +2383,10 @@ async fn publish_refuses_a_partitioner_it_does_not_know() {
     .await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], "bad_request", "{body}");
-    assert_eq!(body["message"], "unknown partitioner 'sarama': expected 'java' or 'librdkafka'", "{body}");
+    assert_eq!(
+        body["message"], "unknown partitioner 'sarama': expected 'java' or 'librdkafka'",
+        "{body}"
+    );
 
     let (status, body) = post_json(
         app(state_editable(&bootstrap)),
@@ -2233,7 +2396,10 @@ async fn publish_refuses_a_partitioner_it_does_not_know() {
     .await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], "bad_request", "{body}");
-    assert_eq!(body["message"], "unknown partitioner 5: expected 'java' or 'librdkafka'", "{body}");
+    assert_eq!(
+        body["message"], "unknown partitioner 5: expected 'java' or 'librdkafka'",
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -2243,11 +2409,17 @@ async fn publish_is_refused_on_a_topic_whose_subject_holds_a_schema() {
     create_topic(&bootstrap, "publish-plain-topic", 1).await;
     let registry = stub_registry(vec![("publish-avro-topic-value", None)]).await;
     let state = state_editable_with_registry(&bootstrap, Some(&registry));
-    let (_, check) =
-        get_json(app(state.clone()), "/api/clusters/test/topics/publish-avro-topic/publish-check").await;
+    let (_, check) = get_json(
+        app(state.clone()),
+        "/api/clusters/test/topics/publish-avro-topic/publish-check",
+    )
+    .await;
     assert_eq!(check["schema"]["value"], "AVRO", "{check}");
     assert_eq!(check["schema"]["key"], serde_json::Value::Null, "{check}");
-    assert!(check["blocked"].as_str().unwrap().contains("AVRO"), "{check}");
+    assert!(
+        check["blocked"].as_str().unwrap().contains("AVRO"),
+        "{check}"
+    );
     let (status, body) = post_json(
         app(state.clone()),
         "/api/clusters/test/topics/publish-avro-topic/publish",
@@ -2257,8 +2429,11 @@ async fn publish_is_refused_on_a_topic_whose_subject_holds_a_schema() {
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["code"], "schema_topic", "{body}");
     // A topic the registry knows nothing about is unaffected by its presence.
-    let (_, check) =
-        get_json(app(state), "/api/clusters/test/topics/publish-plain-topic/publish-check").await;
+    let (_, check) = get_json(
+        app(state),
+        "/api/clusters/test/topics/publish-plain-topic/publish-check",
+    )
+    .await;
     assert_eq!(check["blocked"], serde_json::Value::Null, "{check}");
 }
 
@@ -2530,9 +2705,14 @@ async fn a_filtered_scan_grows_its_chunk_on_a_real_broker_and_finds_every_match_
     let bootstrap = start_kafka().await;
     create_topic(&bootstrap, "growing-scan-topic", 2).await;
     let enough_for_a_first_chunk_a_doubled_one_and_a_remainder = 7_000i64;
-    let records: Vec<(i32, String, String, i64)> = (0..enough_for_a_first_chunk_a_doubled_one_and_a_remainder)
+    let records: Vec<(i32, String, String, i64)> = (0
+        ..enough_for_a_first_chunk_a_doubled_one_and_a_remainder)
         .map(|i| {
-            let value = if i % 100 == 0 { format!("needle-{i}") } else { format!("hay-{i}") };
+            let value = if i % 100 == 0 {
+                format!("needle-{i}")
+            } else {
+                format!("hay-{i}")
+            };
             ((i % 2) as i32, format!("k{i}"), value, 1_000 + i)
         })
         .collect();
@@ -2551,7 +2731,8 @@ async fn a_filtered_scan_grows_its_chunk_on_a_real_broker_and_finds_every_match_
         .filter(|(name, _)| name == "match")
         .map(|(_, m)| m["value"]["text"].as_str().unwrap().to_string())
         .collect();
-    let every_needle_newest_first: Vec<String> = (0..enough_for_a_first_chunk_a_doubled_one_and_a_remainder)
+    let every_needle_newest_first: Vec<String> = (0
+        ..enough_for_a_first_chunk_a_doubled_one_and_a_remainder)
         .rev()
         .filter(|i| i % 100 == 0)
         .map(|i| format!("needle-{i}"))
@@ -4920,7 +5101,9 @@ async fn read_pool_names_an_unknown_topic_immediately() {
     assert!(
         matches!(
             err,
-            arne::kafka::ReadError::Protocol(kafka_protocol::ResponseError::UnknownTopicOrPartition)
+            arne::kafka::ReadError::Protocol(
+                kafka_protocol::ResponseError::UnknownTopicOrPartition
+            )
         ),
         "{err:?}"
     );
@@ -4963,10 +5146,22 @@ async fn a_page_more_than_four_mebibytes_below_the_head_is_still_fully_read() {
         .filter(|(n, _)| n == "match")
         .map(|(_, m)| m["offset"].as_i64().unwrap())
         .collect();
-    assert_eq!(offsets, (0..6).rev().collect::<Vec<_>>(), "every record, newest first");
-    let (_, end) = events.iter().find(|(n, _)| n == "page_end").unwrap().clone();
+    assert_eq!(
+        offsets,
+        (0..6).rev().collect::<Vec<_>>(),
+        "every record, newest first"
+    );
+    let (_, end) = events
+        .iter()
+        .find(|(n, _)| n == "page_end")
+        .unwrap()
+        .clone();
     assert_eq!(end["exhausted"], true);
-    assert!(started.elapsed() < std::time::Duration::from_secs(15), "took {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "took {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
@@ -4984,8 +5179,15 @@ async fn a_cold_page_of_a_wide_topic_connects_once_per_broker_and_asks_metadata_
     for r in futures_util::future::join_all(fetches).await {
         assert_eq!(r.unwrap().records.len(), 1);
     }
-    assert_eq!(pool.connections_opened(), 2, "one bootstrap connection plus the single broker");
-    assert_eq!(stats.report().totals.get("Metadata").copied().unwrap_or(0), 1);
+    assert_eq!(
+        pool.connections_opened(),
+        2,
+        "one bootstrap connection plus the single broker"
+    );
+    assert_eq!(
+        stats.report().totals.get("Metadata").copied().unwrap_or(0),
+        1
+    );
 }
 
 #[tokio::test]

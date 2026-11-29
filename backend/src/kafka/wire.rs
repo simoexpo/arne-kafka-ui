@@ -1,5 +1,4 @@
 use super::error::ReadError;
-use std::time::Duration;
 use super::sasl;
 use crate::config::{ClusterConfig, SaslConfig, SaslMechanism};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -11,6 +10,7 @@ use kafka_protocol::protocol::{Decodable, Encodable, Request, StrBytes};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -75,7 +75,11 @@ impl std::fmt::Debug for Connection {
 }
 
 impl Connection {
-    pub async fn open(addr: &str, security: &Security, timeout: Duration) -> Result<Connection, ReadError> {
+    pub async fn open(
+        addr: &str,
+        security: &Security,
+        timeout: Duration,
+    ) -> Result<Connection, ReadError> {
         tokio::time::timeout(timeout, Self::open_inner(addr, security))
             .await
             .map_err(|_| ReadError::Timeout(format!("connecting to {addr}")))?
@@ -94,8 +98,10 @@ impl Connection {
                 ..
             } => {
                 let connector = tokio_rustls::TlsConnector::from(tls_config());
-                let name = rustls::pki_types::ServerName::try_from(server_name.clone())
-                    .map_err(|e| ReadError::Transport(format!("TLS server name {server_name}: {e}")))?;
+                let name =
+                    rustls::pki_types::ServerName::try_from(server_name.clone()).map_err(|e| {
+                        ReadError::Transport(format!("TLS server name {server_name}: {e}"))
+                    })?;
                 let stream = connector
                     .connect(name, tcp)
                     .await
@@ -128,7 +134,9 @@ impl Connection {
     async fn negotiate_versions(&mut self) -> Result<(), ReadError> {
         let req = ApiVersionsRequest::default()
             .with_client_software_name(StrBytes::from_string(CLIENT_ID.to_string()))
-            .with_client_software_version(StrBytes::from_string(env!("CARGO_PKG_VERSION").to_string()));
+            .with_client_software_version(StrBytes::from_string(
+                env!("CARGO_PKG_VERSION").to_string(),
+            ));
         let res: ApiVersionsResponse = self.call_version(req, 3, HANDSHAKE_CALL).await?;
         if res.error_code != 0 {
             return Err(ReadError::Unsupported(format!(
@@ -210,14 +218,26 @@ impl Connection {
         self.dead.load(Ordering::SeqCst)
     }
 
-    pub async fn call<R: Request>(&self, req: R, deadline: Duration) -> Result<R::Response, ReadError> {
+    pub async fn call<R: Request>(
+        &self,
+        req: R,
+        deadline: Duration,
+    ) -> Result<R::Response, ReadError> {
         let version = self.version_for::<R>().ok_or_else(|| {
-            ReadError::Unsupported(format!("broker and client share no version of API {}", R::KEY))
+            ReadError::Unsupported(format!(
+                "broker and client share no version of API {}",
+                R::KEY
+            ))
         })?;
         self.call_version(req, version, deadline).await
     }
 
-    async fn call_version<R: Request>(&self, req: R, version: i16, deadline: Duration) -> Result<R::Response, ReadError> {
+    async fn call_version<R: Request>(
+        &self,
+        req: R,
+        version: i16,
+        deadline: Duration,
+    ) -> Result<R::Response, ReadError> {
         if self.is_dead() {
             return Err(ReadError::Transport("connection is closed".into()));
         }
@@ -256,7 +276,11 @@ impl Connection {
         }
         let raw = match tokio::time::timeout(deadline, rx).await {
             Ok(Ok(result)) => result?,
-            Ok(Err(_)) => return Err(ReadError::Transport("connection closed while waiting".into())),
+            Ok(Err(_)) => {
+                return Err(ReadError::Transport(
+                    "connection closed while waiting".into(),
+                ));
+            }
             Err(_) => {
                 self.forget(correlation_id);
                 self.dead.store(true, Ordering::SeqCst);
@@ -355,7 +379,10 @@ mod tests {
         let mut buf = BytesMut::new();
         ResponseHeader::default()
             .with_correlation_id(header.correlation_id)
-            .encode(&mut buf, api.response_header_version(header.request_api_version))
+            .encode(
+                &mut buf,
+                api.response_header_version(header.request_api_version),
+            )
             .unwrap();
         buf.put_slice(body);
         let mut frame = BytesMut::new();
@@ -403,7 +430,8 @@ mod tests {
                 let advertise = advertise.clone();
                 tokio::spawn(async move {
                     while let Some((header, _)) = read_frame(&mut stream).await {
-                        let body = encoded(&api_versions_with(&*advertise), header.request_api_version);
+                        let body =
+                            encoded(&api_versions_with(&*advertise), header.request_api_version);
                         write_frame(&mut stream, ApiKey::ApiVersions, &header, &body).await;
                     }
                 });
@@ -419,7 +447,9 @@ mod tests {
     type Script = dyn Fn(RequestHeader, BytesMut) -> Option<Vec<u8>> + Send + Sync;
 
     /// Answers ApiVersions itself, then runs `script` per frame; `None` closes the socket.
-    async fn fake_broker(script: impl Fn(RequestHeader, BytesMut) -> Option<Vec<u8>> + Send + Sync + 'static) -> String {
+    async fn fake_broker(
+        script: impl Fn(RequestHeader, BytesMut) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let script: Arc<Script> = Arc::new(script);
@@ -430,7 +460,9 @@ mod tests {
                     while let Some((header, body)) = read_frame(&mut stream).await {
                         let api = ApiKey::try_from(header.request_api_key).unwrap();
                         let answer = match api {
-                            ApiKey::ApiVersions => Some(encoded(&api_versions(), header.request_api_version)),
+                            ApiKey::ApiVersions => {
+                                Some(encoded(&api_versions(), header.request_api_version))
+                            }
                             _ => script(header.clone(), body),
                         };
                         match answer {
@@ -467,7 +499,9 @@ mod tests {
     #[tokio::test]
     async fn negotiates_the_highest_shared_version_capped_by_what_we_implement() {
         let addr = fake_broker(|_, _| None).await;
-        let conn = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2)).await.unwrap();
+        let conn = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2))
+            .await
+            .unwrap();
         assert_eq!(conn.version_for::<FetchRequest>(), Some(12));
         assert_eq!(conn.version_for::<ListOffsetsRequest>(), Some(7));
         assert_eq!(conn.version_for::<MetadataRequest>(), Some(9));
@@ -481,7 +515,9 @@ mod tests {
             _ => None,
         })
         .await;
-        let conn = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2)).await.unwrap();
+        let conn = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2))
+            .await
+            .unwrap();
         assert_eq!(conn.version_for::<FetchRequest>(), None);
         assert_eq!(conn.version_for::<ListOffsetsRequest>(), None);
         assert_eq!(conn.version_for::<MetadataRequest>(), Some(9));
@@ -494,16 +530,34 @@ mod tests {
             None
         })
         .await;
-        let conn = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2)).await.unwrap();
-        let err = conn.call(MetadataRequest::default(), Duration::from_millis(50)).await.unwrap_err();
+        let conn = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let err = conn
+            .call(MetadataRequest::default(), Duration::from_millis(50))
+            .await
+            .unwrap_err();
         assert!(matches!(err, ReadError::Timeout(_)), "{err:?}");
-        assert!(conn.is_dead(), "a connection that stopped answering is not reused");
+        assert!(
+            conn.is_dead(),
+            "a connection that stopped answering is not reused"
+        );
     }
 
     #[tokio::test]
     async fn two_requests_in_flight_each_get_their_own_response() {
-        let addr = fake_broker(|header, _| Some(metadata_answer(&header, &format!("answer-{}", header.correlation_id)))).await;
-        let conn = Arc::new(Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2)).await.unwrap());
+        let addr = fake_broker(|header, _| {
+            Some(metadata_answer(
+                &header,
+                &format!("answer-{}", header.correlation_id),
+            ))
+        })
+        .await;
+        let conn = Arc::new(
+            Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2))
+                .await
+                .unwrap(),
+        );
         let (a, b) = tokio::join!(
             conn.call(MetadataRequest::default(), Duration::from_secs(2)),
             conn.call(MetadataRequest::default(), Duration::from_secs(2)),
@@ -517,8 +571,13 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_socket_fails_every_in_flight_request_and_marks_the_connection_dead() {
         let addr = fake_broker(|_, _| None).await;
-        let conn = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2)).await.unwrap();
-        let err = conn.call(MetadataRequest::default(), Duration::from_secs(2)).await.unwrap_err();
+        let conn = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let err = conn
+            .call(MetadataRequest::default(), Duration::from_secs(2))
+            .await
+            .unwrap_err();
         assert!(matches!(err, ReadError::Transport(_)), "{err:?}");
         assert!(conn.is_dead());
     }
@@ -532,13 +591,21 @@ mod tests {
             Some(metadata_answer(&header, "c"))
         })
         .await;
-        let conn = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2)).await.unwrap();
-        let slow = conn.call(MetadataRequest::default(), Duration::from_millis(50)).await;
+        let conn = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let slow = conn
+            .call(MetadataRequest::default(), Duration::from_millis(50))
+            .await;
         assert!(matches!(slow, Err(ReadError::Timeout(_))), "{slow:?}");
         assert!(conn.is_dead());
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let again = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2)).await.unwrap();
-        let fresh = again.call(MetadataRequest::default(), Duration::from_secs(2)).await;
+        let again = Connection::open(&addr, &Security::Plaintext, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let fresh = again
+            .call(MetadataRequest::default(), Duration::from_secs(2))
+            .await;
         assert!(fresh.is_ok(), "{fresh:?}");
     }
 
@@ -546,41 +613,62 @@ mod tests {
     async fn sasl_plain_sends_handshake_then_credentials() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
         let seen_in = seen.clone();
-        let addr = fake_broker(move |header, mut body| match ApiKey::try_from(header.request_api_key).unwrap() {
-            ApiKey::SaslHandshake => Some(encoded(
-                &SaslHandshakeResponse::default().with_mechanisms(vec![s("PLAIN")]),
-                header.request_api_version,
-            )),
-            ApiKey::SaslAuthenticate => {
-                let req = SaslAuthenticateRequest::decode(&mut body, header.request_api_version).unwrap();
-                seen_in.lock().unwrap().push(req.auth_bytes.to_vec());
-                Some(encoded(&SaslAuthenticateResponse::default(), header.request_api_version))
+        let addr = fake_broker(move |header, mut body| {
+            match ApiKey::try_from(header.request_api_key).unwrap() {
+                ApiKey::SaslHandshake => Some(encoded(
+                    &SaslHandshakeResponse::default().with_mechanisms(vec![s("PLAIN")]),
+                    header.request_api_version,
+                )),
+                ApiKey::SaslAuthenticate => {
+                    let req =
+                        SaslAuthenticateRequest::decode(&mut body, header.request_api_version)
+                            .unwrap();
+                    seen_in.lock().unwrap().push(req.auth_bytes.to_vec());
+                    Some(encoded(
+                        &SaslAuthenticateResponse::default(),
+                        header.request_api_version,
+                    ))
+                }
+                _ => Some(metadata_answer(&header, "c")),
             }
-            _ => Some(metadata_answer(&header, "c")),
         })
         .await;
-        let conn = Connection::open(&addr, &sasl_plain_config("p"), Duration::from_secs(2)).await.unwrap();
+        let conn = Connection::open(&addr, &sasl_plain_config("p"), Duration::from_secs(2))
+            .await
+            .unwrap();
         assert_eq!(seen.lock().unwrap().as_slice(), &[b"\0u\0p".to_vec()]);
-        assert!(conn.call(MetadataRequest::default(), Duration::from_secs(2)).await.is_ok());
+        assert!(
+            conn.call(MetadataRequest::default(), Duration::from_secs(2))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
     async fn sasl_failure_is_named_as_auth() {
-        let addr = fake_broker(|header, _| match ApiKey::try_from(header.request_api_key).unwrap() {
-            ApiKey::SaslHandshake => Some(encoded(
-                &SaslHandshakeResponse::default().with_mechanisms(vec![s("PLAIN")]),
-                header.request_api_version,
-            )),
-            ApiKey::SaslAuthenticate => Some(encoded(
-                &SaslAuthenticateResponse::default()
-                    .with_error_code(58)
-                    .with_error_message(Some(s("bad credentials"))),
-                header.request_api_version,
-            )),
-            _ => None,
-        })
-        .await;
-        let err = Connection::open(&addr, &sasl_plain_config("wrong"), Duration::from_secs(2)).await.unwrap_err();
-        assert!(matches!(err, ReadError::Auth(ref m) if m.contains("bad credentials")), "{err:?}");
+        let addr =
+            fake_broker(
+                |header, _| match ApiKey::try_from(header.request_api_key).unwrap() {
+                    ApiKey::SaslHandshake => Some(encoded(
+                        &SaslHandshakeResponse::default().with_mechanisms(vec![s("PLAIN")]),
+                        header.request_api_version,
+                    )),
+                    ApiKey::SaslAuthenticate => Some(encoded(
+                        &SaslAuthenticateResponse::default()
+                            .with_error_code(58)
+                            .with_error_message(Some(s("bad credentials"))),
+                        header.request_api_version,
+                    )),
+                    _ => None,
+                },
+            )
+            .await;
+        let err = Connection::open(&addr, &sasl_plain_config("wrong"), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ReadError::Auth(ref m) if m.contains("bad credentials")),
+            "{err:?}"
+        );
     }
 }

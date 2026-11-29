@@ -23,12 +23,18 @@ fn stalled_at(chunk_records_that_stalled: u64, chunk_records_from_now_on: u64) -
 
 #[test]
 fn a_scan_that_never_stalled_stays_unlimited_after_a_clean_chunk() {
-    assert_eq!(StallLimit::none().after_a_clean_chunk(2_000), StallLimit::none());
+    assert_eq!(
+        StallLimit::none().after_a_clean_chunk(2_000),
+        StallLimit::none()
+    );
 }
 
 #[test]
 fn the_first_stall_limits_the_scan_to_the_halved_chunk_and_waits_four_clean_chunks() {
-    assert_eq!(StallLimit::none().after_a_stall(stalled_at(8_000, 4_000)), limit_of(4_000, 0, 4, None));
+    assert_eq!(
+        StallLimit::none().after_a_stall(stalled_at(8_000, 4_000)),
+        limit_of(4_000, 0, 4, None)
+    );
 }
 
 #[test]

@@ -1,11 +1,11 @@
+use super::pool::{PartitionReader, ReadPool};
 use crate::message::fetch::RawRecord;
 use futures_util::future::BoxFuture;
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use super::pool::{PartitionReader, ReadPool};
-use std::collections::VecDeque;
-use std::sync::Arc;
 
 pub const TAIL_MAX_WAIT_MS: i32 = 1_000;
 pub const TAIL_MAX_BYTES: i32 = 4 * 1024 * 1024;
@@ -60,7 +60,13 @@ fn poll_partition(t: &mut PartitionTail) -> BoxFuture<'_, PollOutcome> {
         }
         match t
             .pool
-            .fetch(&t.topic, t.partition, t.next, TAIL_MAX_BYTES, TAIL_MAX_WAIT_MS)
+            .fetch(
+                &t.topic,
+                t.partition,
+                t.next,
+                TAIL_MAX_BYTES,
+                TAIL_MAX_WAIT_MS,
+            )
             .await
         {
             Ok(fetched) => {
@@ -145,8 +151,13 @@ mod tests {
         script.into_iter().collect()
     }
 
-    fn next_or_error(s: &mut std::collections::VecDeque<PollOutcome>) -> BoxFuture<'_, PollOutcome> {
-        Box::pin(async move { s.pop_front().unwrap_or(PollOutcome::Error("transient".into())) })
+    fn next_or_error(
+        s: &mut std::collections::VecDeque<PollOutcome>,
+    ) -> BoxFuture<'_, PollOutcome> {
+        Box::pin(async move {
+            s.pop_front()
+                .unwrap_or(PollOutcome::Error("transient".into()))
+        })
     }
 
     #[tokio::test]
@@ -164,7 +175,8 @@ mod tests {
             stall_timeout,
         )
         .await;
-        let err = result.expect_err("persistent poll errors must eventually surface as a terminal error");
+        let err =
+            result.expect_err("persistent poll errors must eventually surface as a terminal error");
         assert!(err.contains("stalled"), "got: {err}");
         assert!(err.contains("broker transport failure"), "got: {err}");
         assert!(start.elapsed() < Duration::from_secs(5));
@@ -196,7 +208,10 @@ mod tests {
             stall_timeout,
         )
         .await;
-        assert!(result.is_ok(), "a quiet topic must never be reported as stalled: {result:?}");
+        assert!(
+            result.is_ok(),
+            "a quiet topic must never be reported as stalled: {result:?}"
+        );
     }
 
     #[tokio::test]
@@ -211,8 +226,15 @@ mod tests {
             PollOutcome::Message(dummy_record(0)),
         ]);
         let result = drive_tail_poll(&mut script, next_or_error, &cancel, &tx, stall_timeout).await;
-        assert!(result.is_err(), "sustained errors after the reset must still eventually stall");
-        assert!(start.elapsed() >= stall_timeout, "elapsed: {:?}", start.elapsed());
+        assert!(
+            result.is_err(),
+            "sustained errors after the reset must still eventually stall"
+        );
+        assert!(
+            start.elapsed() >= stall_timeout,
+            "elapsed: {:?}",
+            start.elapsed()
+        );
         drop(rx);
     }
 
@@ -243,7 +265,10 @@ mod tests {
             stall_timeout,
         )
         .await;
-        assert!(result.is_err(), "sustained errors after the quiet gap must still eventually stall");
+        assert!(
+            result.is_err(),
+            "sustained errors after the quiet gap must still eventually stall"
+        );
         assert!(
             start.elapsed() >= stall_timeout * 3,
             "elapsed: {:?} (expected the quiet sleep {:?} plus a fresh stall_timeout {:?})",
@@ -260,7 +285,14 @@ mod tests {
         let (tx, rx) = mpsc::channel(8);
         drop(rx);
         let mut script = scripted(vec![PollOutcome::Message(dummy_record(0))]);
-        let result = drive_tail_poll(&mut script, next_or_error, &cancel, &tx, Duration::from_secs(5)).await;
+        let result = drive_tail_poll(
+            &mut script,
+            next_or_error,
+            &cancel,
+            &tx,
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(result.is_ok());
     }
 }

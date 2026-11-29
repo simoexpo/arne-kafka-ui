@@ -477,11 +477,7 @@ impl ClusterHandle {
                 call_stats::CONSUMER,
             ))
             .ok()?;
-        let brokers = consumer
-            .fetch_metadata(None, timeout)
-            .ok()?
-            .brokers()
-            .len();
+        let brokers = consumer.fetch_metadata(None, timeout).ok()?.brokers().len();
         self.swap_clients(consumer);
         self.health_failures.store(0, Ordering::SeqCst);
         tracing::warn!(cluster = %self.name, "stale kafka connection replaced with a fresh one");
@@ -768,10 +764,17 @@ mod tests {
         );
         handle.record_shared_failure();
         let log = capture_log(|| handle.probe_health(Duration::from_millis(300)));
-        let painted: Vec<&str> = log.lines().filter(|l| l.contains("cluster unreachable")).collect();
+        let painted: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("cluster unreachable"))
+            .collect();
         assert_eq!(painted.len(), 1, "exactly one red line:\n{log}");
         assert!(painted[0].contains("cluster=a"), "{}", painted[0]);
-        assert!(painted[0].contains("error=describe cluster"), "{}", painted[0]);
+        assert!(
+            painted[0].contains("error=describe cluster"),
+            "{}",
+            painted[0]
+        );
     }
 
     /// Everything the closure logs, rendered as the binary would render it.

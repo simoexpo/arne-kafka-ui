@@ -196,11 +196,11 @@ pub fn resolve_positions_blocking(
                         offset,
                     ))?
                     .and_then(|r| r.timestamp_ms)
-                .ok_or_else(|| {
-                    ApiError::bad_request(format!(
-                        "no message with a timestamp at partition {partition} offset {offset}"
-                    ))
-                })?;
+                    .ok_or_else(|| {
+                        ApiError::bad_request(format!(
+                            "no message with a timestamp at partition {partition} offset {offset}"
+                        ))
+                    })?;
                 let aligned =
                     resolve_timestamp_offsets_blocking(handle, topic, watermarks, anchor_ts)?;
                 Anchor::OffsetForwardAligned {

@@ -382,9 +382,16 @@ limits: { sampler_interval_secs: 5 }
     #[test]
     fn each_action_is_its_own_opt_in_and_both_are_off_by_default() {
         let cfg = parse(GOOD).unwrap();
-        assert_eq!(cfg.clusters[0].actions, ActionsConfig::default(), "prod never opted in");
+        assert_eq!(
+            cfg.clusters[0].actions,
+            ActionsConfig::default(),
+            "prod never opted in"
+        );
         assert!(!cfg.clusters[0].actions.reset_offsets && !cfg.clusters[0].actions.publish);
-        assert!(cfg.clusters[1].actions.reset_offsets, "local opted into resets");
+        assert!(
+            cfg.clusters[1].actions.reset_offsets,
+            "local opted into resets"
+        );
         assert!(!cfg.clusters[1].actions.publish, "but not into publishing");
     }
 

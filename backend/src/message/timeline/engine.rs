@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::cluster::ClusterHandle;
-use futures_util::future::BoxFuture;
 use crate::error::ApiError;
 use crate::message::MessageOut;
 use crate::message::fetch::{self, RawRecord};
 use crate::message::filter::{self, Filter};
 use crate::message::range::{self, PartitionRange};
+use futures_util::future::BoxFuture;
 
 use super::cursor::{Cursor, Direction};
 use super::event::TimelineEvent;
@@ -66,10 +66,16 @@ const FIRST_CHUNK_RECORDS: u64 = 2_000;
 const CHUNK_DECODED_BYTES_CEILING: u64 = 32 * 1024 * 1024;
 /// A chunk fetched in under a quarter of the delivery window can double and
 /// still land in under half of it, well clear of a stall.
-const FAST_CHUNK: Duration = Duration::from_millis(crate::kafka::fetch::FETCH_DEADLINE.as_millis() as u64 / 4);
+const FAST_CHUNK: Duration =
+    Duration::from_millis(crate::kafka::fetch::FETCH_DEADLINE.as_millis() as u64 / 4);
 
-fn whole_chunk_fetch_time(fetch_took: Duration, offsets_fetched: u64, offsets_in_chunk: u64) -> Option<Duration> {
-    (offsets_fetched > 0).then(|| fetch_took.mul_f64(offsets_in_chunk as f64 / offsets_fetched as f64))
+fn whole_chunk_fetch_time(
+    fetch_took: Duration,
+    offsets_fetched: u64,
+    offsets_in_chunk: u64,
+) -> Option<Duration> {
+    (offsets_fetched > 0)
+        .then(|| fetch_took.mul_f64(offsets_in_chunk as f64 / offsets_fetched as f64))
 }
 
 fn grown_chunk_records(
@@ -78,8 +84,9 @@ fn grown_chunk_records(
     decoded_record_bytes: Option<u64>,
     largest_chunk_allowed: u64,
 ) -> u64 {
-    let records_within_the_byte_ceiling = decoded_record_bytes
-        .map_or(u64::MAX, |bytes| (CHUNK_DECODED_BYTES_CEILING / bytes.max(1)).max(1));
+    let records_within_the_byte_ceiling = decoded_record_bytes.map_or(u64::MAX, |bytes| {
+        (CHUNK_DECODED_BYTES_CEILING / bytes.max(1)).max(1)
+    });
     let grown = if estimated_whole_chunk_time.is_some_and(|took| took < FAST_CHUNK) {
         chunk_records.saturating_mul(2)
     } else {
@@ -99,7 +106,9 @@ fn chunk_records_after_a_stall(chunk_records: u64) -> u64 {
 fn decoded_bytes_per_record(records: &[RawRecord]) -> Option<u64> {
     let decoded_bytes: usize = records
         .iter()
-        .map(|record| record.key.as_ref().map_or(0, Vec::len) + record.value.as_ref().map_or(0, Vec::len))
+        .map(|record| {
+            record.key.as_ref().map_or(0, Vec::len) + record.value.as_ref().map_or(0, Vec::len)
+        })
         .sum();
     (!records.is_empty()).then(|| (decoded_bytes / records.len()) as u64)
 }
@@ -266,16 +275,24 @@ fn offsets_expected_to_hold(rows_needed: u64, offsets_scanned: u64, rows_found: 
     if offsets_scanned <= rows_found {
         return rows_needed;
     }
-    rows_needed.saturating_mul(offsets_scanned).div_ceil(rows_found.max(1))
+    rows_needed
+        .saturating_mul(offsets_scanned)
+        .div_ceil(rows_found.max(1))
 }
 
 /// A whole page's worth, because asking only for the rows still needed
 /// comes back short wherever the empty offsets run denser than the page
 /// has seen so far. What that reads beyond those rows is only worth
 /// reading if the next page can be served from it.
-fn offsets_asked_of_each_partition(for_the_whole_page: u64, for_the_rows_needed: u64, active_partitions: u64) -> u64 {
+fn offsets_asked_of_each_partition(
+    for_the_whole_page: u64,
+    for_the_rows_needed: u64,
+    active_partitions: u64,
+) -> u64 {
     let kept_for_the_next_page = leftovers::LEFTOVER_CAP as u64 / active_partitions.max(1);
-    for_the_whole_page.min(kept_for_the_next_page).max(for_the_rows_needed)
+    for_the_whole_page
+        .min(kept_for_the_next_page)
+        .max(for_the_rows_needed)
 }
 
 /// A partition served from memory that runs dry ends the chunk early and
@@ -286,7 +303,9 @@ fn offsets_asked_of_each_partition(for_the_whole_page: u64, for_the_rows_needed:
 fn fewest_kept_records_served_beside_a_fetch(rows_needed: u64, active_partitions: u64) -> usize {
     const TIMES_ITS_EVEN_SHARE: u64 = 3;
     let even_share = rows_needed.div_ceil(active_partitions.max(1));
-    even_share.saturating_mul(TIMES_ITS_EVEN_SHARE).min(rows_needed) as usize
+    even_share
+        .saturating_mul(TIMES_ITS_EVEN_SHARE)
+        .min(rows_needed) as usize
 }
 
 /// Partitions with ground left to cover in `direction` — the ones that will
@@ -408,7 +427,14 @@ async fn scan_chunk(
         }
     };
     let outcome = source
-        .fetch(topic, &windows, cap, wire_bytes_per_decoded_record, cancelled, &mut on_fetched)
+        .fetch(
+            topic,
+            &windows,
+            cap,
+            wire_bytes_per_decoded_record,
+            cancelled,
+            &mut on_fetched,
+        )
         .await?;
     Ok((outcome, windows))
 }
@@ -1047,7 +1073,8 @@ async fn page_loop(
             span_ceiling = grown_span(span_ceiling, span, delivered, recovery_limit);
         }
         if ran_at_the_scan_target {
-            let estimated_whole_chunk_time = whole_chunk_fetch_time(fetch_took, offsets_fetched, offsets_in_chunk);
+            let estimated_whole_chunk_time =
+                whole_chunk_fetch_time(fetch_took, offsets_fetched, offsets_in_chunk);
             let fetched_from_the_broker = estimated_whole_chunk_time.is_some();
             if fetched_from_the_broker {
                 stall_limit = stall_limit.after_a_clean_chunk(chunk_records);

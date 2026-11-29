@@ -30,11 +30,12 @@ impl StallLimit {
     }
 
     pub fn after_a_stall(self, stall: Stall) -> Self {
-        let clean_chunks_to_wait = if self.was_a_try_of_the_larger_chunk(stall.chunk_records_that_stalled) {
-            self.clean_chunks_to_wait.saturating_mul(2)
-        } else {
-            self.clean_chunks_to_wait
-        };
+        let clean_chunks_to_wait =
+            if self.was_a_try_of_the_larger_chunk(stall.chunk_records_that_stalled) {
+                self.clean_chunks_to_wait.saturating_mul(2)
+            } else {
+                self.clean_chunks_to_wait
+            };
         StallLimit {
             largest_chunk_allowed: stall.chunk_records_from_now_on,
             clean_chunks: 0,
@@ -93,7 +94,10 @@ impl StallLimit {
 
     fn with_the_limit_raised(self) -> Self {
         StallLimit {
-            largest_chunk_allowed: self.largest_chunk_allowed.saturating_mul(2).min(MAX_CHUNK_RECORDS),
+            largest_chunk_allowed: self
+                .largest_chunk_allowed
+                .saturating_mul(2)
+                .min(MAX_CHUNK_RECORDS),
             clean_chunks: 0,
             trying_larger_than: Some(self.largest_chunk_allowed),
             ..self

@@ -88,7 +88,9 @@ pub async fn publish_check(
     Path((cluster, topic)): Path<(String, String)>,
 ) -> Result<Json<crate::cluster::publish::PublishCheck>, ApiError> {
     let handle = state.registry.get(&cluster)?;
-    Ok(Json(crate::cluster::publish::publish_check(handle, topic).await?))
+    Ok(Json(
+        crate::cluster::publish::publish_check(handle, topic).await?,
+    ))
 }
 
 #[derive(serde::Deserialize)]
@@ -105,7 +107,8 @@ pub async fn publish(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let handle = state.registry.get(&cluster)?;
     let partitioner = crate::cluster::publish::partitioner_named(body.partitioner.as_ref())?;
-    let published = crate::cluster::publish::publish(handle, topic, body.messages, partitioner).await?;
+    let published =
+        crate::cluster::publish::publish(handle, topic, body.messages, partitioner).await?;
     Ok(Json(serde_json::json!({
         "published": published,
         "as_of": crate::util::now_ms(),

@@ -61,7 +61,9 @@ pub enum Partitioner {
 
 pub fn partitioner_named(name: Option<&serde_json::Value>) -> Result<Partitioner, ApiError> {
     let unknown = |shown: String| {
-        ApiError::bad_request(format!("unknown partitioner {shown}: expected 'java' or 'librdkafka'"))
+        ApiError::bad_request(format!(
+            "unknown partitioner {shown}: expected 'java' or 'librdkafka'"
+        ))
     };
     match name {
         None => Ok(Partitioner::Java),
@@ -118,7 +120,11 @@ pub async fn topic_schemas(handle: &ClusterHandle, topic: &str) -> Result<TopicS
 /// blocked before any lookup.
 async fn blocker(handle: &ClusterHandle, topic: &str, schema: &TopicSchemas) -> Option<ApiError> {
     if !handle.config.actions.publish {
-        return Some(ApiError::action_disabled(&handle.name, "publishing", "publish"));
+        return Some(ApiError::action_disabled(
+            &handle.name,
+            "publishing",
+            "publish",
+        ));
     }
     schema
         .value
@@ -127,7 +133,10 @@ async fn blocker(handle: &ClusterHandle, topic: &str, schema: &TopicSchemas) -> 
         .map(|kind| ApiError::schema_topic(&handle.name, topic, kind))
 }
 
-pub async fn publish_check(handle: Arc<ClusterHandle>, topic: String) -> Result<PublishCheck, ApiError> {
+pub async fn publish_check(
+    handle: Arc<ClusterHandle>,
+    topic: String,
+) -> Result<PublishCheck, ApiError> {
     super::admin::topic_detail(handle.clone(), topic.clone()).await?;
     let schema = if handle.config.actions.publish {
         topic_schemas(&handle, &topic).await?
@@ -153,10 +162,16 @@ pub async fn publish(
     partitioner: Partitioner,
 ) -> Result<Vec<Published>, ApiError> {
     if messages.is_empty() {
-        return Err(ApiError::bad_request("nothing to publish: no messages given"));
+        return Err(ApiError::bad_request(
+            "nothing to publish: no messages given",
+        ));
     }
     if !handle.config.actions.publish {
-        return Err(ApiError::action_disabled(&handle.name, "publishing", "publish"));
+        return Err(ApiError::action_disabled(
+            &handle.name,
+            "publishing",
+            "publish",
+        ));
     }
     super::admin::topic_detail(handle.clone(), topic.clone()).await?;
     let schema = topic_schemas(&handle, &topic).await?;
@@ -164,7 +179,10 @@ pub async fn publish(
         return Err(blocked);
     }
     let mut config = super::build_client_config(&handle.config);
-    config.set("message.timeout.ms", PRODUCE_TIMEOUT.as_millis().to_string());
+    config.set(
+        "message.timeout.ms",
+        PRODUCE_TIMEOUT.as_millis().to_string(),
+    );
     config.set("partitioner", librdkafka_partitioner_name(partitioner));
     let producer: FutureProducer = config
         .create()

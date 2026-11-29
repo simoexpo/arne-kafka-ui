@@ -1,7 +1,7 @@
 use super::error::ReadError;
 use crate::message::fetch::RawRecord;
-use bytes::Bytes;
 use bytes::Buf;
+use bytes::Bytes;
 use kafka_protocol::records::{RecordBatchDecoder, TimestampType};
 use std::collections::HashSet;
 
@@ -108,7 +108,12 @@ mod tests {
     use super::*;
     use bytes::{BufMut, BytesMut};
 
-    type TestRecord = (i64, Option<Vec<u8>>, Option<Vec<u8>>, Vec<(String, Vec<u8>)>);
+    type TestRecord = (
+        i64,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Vec<(String, Vec<u8>)>,
+    );
 
     struct TestBatch {
         base_offset: i64,
@@ -310,7 +315,8 @@ mod tests {
 
     #[test]
     fn control_records_are_never_delivered() {
-        let recs = decode_records(concat(&[marker(5, 7, 1), plain(6, &["after"])]), 0, &[]).unwrap();
+        let recs =
+            decode_records(concat(&[marker(5, 7, 1), plain(6, &["after"])]), 0, &[]).unwrap();
         assert_eq!(offsets(&recs), vec![6]);
     }
 
@@ -339,7 +345,12 @@ mod tests {
             transactional: false,
             control: false,
             log_append_time: None,
-            records: vec![(1, None, None, vec![("h".into(), b"v".to_vec()), ("g".into(), vec![])])],
+            records: vec![(
+                1,
+                None,
+                None,
+                vec![("h".into(), b"v".to_vec()), ("g".into(), vec![])],
+            )],
         };
         let recs = decode_records(concat(&[b]), 0, &[]).unwrap();
         assert_eq!(recs[0].key, None);
@@ -358,7 +369,12 @@ mod tests {
             transactional: false,
             control: false,
             log_append_time: None,
-            records: vec![(1, None, None, vec![("h".into(), b"1".to_vec()), ("h".into(), b"2".to_vec())])],
+            records: vec![(
+                1,
+                None,
+                None,
+                vec![("h".into(), b"1".to_vec()), ("h".into(), b"2".to_vec())],
+            )],
         };
         let recs = decode_records(concat(&[b]), 0, &[]).unwrap();
         assert_eq!(recs[0].headers, vec![("h".to_string(), b"2".to_vec())]);
@@ -376,6 +392,10 @@ mod tests {
 
     #[test]
     fn a_response_shorter_than_a_batch_header_delivers_nothing_and_no_error() {
-        assert!(decode_records(Bytes::from_static(b"\x00\x01\x02"), 0, &[]).unwrap().is_empty());
+        assert!(
+            decode_records(Bytes::from_static(b"\x00\x01\x02"), 0, &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 }

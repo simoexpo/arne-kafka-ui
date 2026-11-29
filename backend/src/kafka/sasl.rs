@@ -171,8 +171,12 @@ mod tests {
 
     #[test]
     fn scram_sha256_matches_rfc_7677() {
-        let mut scram = Scram::with_nonce(Mechanism::Sha256, "user", "pencil", "rOprNGfwEbeRWgbNEkqO");
-        assert_eq!(scram.client_first(), b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO".to_vec());
+        let mut scram =
+            Scram::with_nonce(Mechanism::Sha256, "user", "pencil", "rOprNGfwEbeRWgbNEkqO");
+        assert_eq!(
+            scram.client_first(),
+            b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO".to_vec()
+        );
         let server_first =
             b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
         let client_final = scram.client_final(server_first).unwrap();
@@ -197,11 +201,15 @@ mod tests {
 
     #[test]
     fn scram_rejects_a_wrong_server_signature() {
-        let mut scram = Scram::with_nonce(Mechanism::Sha256, "user", "pencil", "rOprNGfwEbeRWgbNEkqO");
+        let mut scram =
+            Scram::with_nonce(Mechanism::Sha256, "user", "pencil", "rOprNGfwEbeRWgbNEkqO");
         scram.client_first();
         scram
             .client_final(b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
             .unwrap();
-        assert!(matches!(scram.verify_server_final(b"v=AAAA"), Err(ReadError::Auth(_))));
+        assert!(matches!(
+            scram.verify_server_final(b"v=AAAA"),
+            Err(ReadError::Auth(_))
+        ));
     }
 }

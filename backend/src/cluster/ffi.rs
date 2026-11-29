@@ -201,7 +201,10 @@ pub fn describe_cluster_blocking(
 
 /// SAFETY: `ops` must point at `count` operations, or be null (the broker
 /// reported none).
-unsafe fn operation_names(ops: *const rd::rd_kafka_AclOperation_t, count: usize) -> Option<Vec<String>> {
+unsafe fn operation_names(
+    ops: *const rd::rd_kafka_AclOperation_t,
+    count: usize,
+) -> Option<Vec<String>> {
     if ops.is_null() {
         return None;
     }
@@ -218,7 +221,11 @@ unsafe fn operation_names(ops: *const rd::rd_kafka_AclOperation_t, count: usize)
 /// SAFETY: `nodes` must point at `count` nodes.
 unsafe fn node_ids(nodes: *mut *const rd::rd_kafka_Node_t, count: usize) -> Vec<i32> {
     // SAFETY: the caller guarantees `count` readable elements.
-    unsafe { (0..count).map(|i| rd::rd_kafka_Node_id(*nodes.add(i))).collect() }
+    unsafe {
+        (0..count)
+            .map(|i| rd::rd_kafka_Node_id(*nodes.add(i)))
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -309,7 +316,11 @@ pub fn describe_topic_blocking(
             let isr = rd::rd_kafka_TopicPartitionInfo_isr(info, &mut isr_count);
             partitions.push(PartitionDescription {
                 id: rd::rd_kafka_TopicPartitionInfo_partition(info),
-                leader: if leader.is_null() { -1 } else { rd::rd_kafka_Node_id(leader) },
+                leader: if leader.is_null() {
+                    -1
+                } else {
+                    rd::rd_kafka_Node_id(leader)
+                },
                 replicas: node_ids(replicas, replica_count),
                 isr: node_ids(isr, isr_count),
             });
@@ -533,7 +544,11 @@ struct OwnedTpl(*mut rd::rd_kafka_topic_partition_list_t);
 
 impl OwnedTpl {
     fn build(partitions: &[(String, i32)], spec: OffsetSpec) -> Result<Self, ApiError> {
-        Self::with_offsets(partitions.iter().map(|(t, p)| (t.as_str(), *p, spec.as_offset())))
+        Self::with_offsets(
+            partitions
+                .iter()
+                .map(|(t, p)| (t.as_str(), *p, spec.as_offset())),
+        )
     }
 
     /// One entry per partition, each with its own offset — what an alter
@@ -787,8 +802,10 @@ pub fn describe_consumer_group_blocking(
             members,
             authorized_operations: {
                 let mut op_count = 0usize;
-                let ops =
-                    rd::rd_kafka_ConsumerGroupDescription_authorized_operations(desc, &mut op_count);
+                let ops = rd::rd_kafka_ConsumerGroupDescription_authorized_operations(
+                    desc,
+                    &mut op_count,
+                );
                 operation_names(ops, op_count)
             },
         }))
