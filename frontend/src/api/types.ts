@@ -244,6 +244,8 @@ export interface Published {
   error: string | null
 }
 
+export type Partitioner = 'java' | 'librdkafka'
+
 export interface NewMessage {
   key: string | null
   // null publishes a tombstone.

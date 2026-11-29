@@ -58,10 +58,24 @@ describe('PublishDialog', () => {
     await confirm('Publish')
     expect(client.publishMessages).toHaveBeenCalledWith('prod', 'orders', [
       { key: 'k1', value: '{"a":1}', headers: [{ key: 'source', value: 'arne' }], partition: 2 },
-    ])
+    ], 'java')
     const outcome = await screen.findByTestId('published-0')
     expect(outcome).toHaveTextContent('partition 2')
     expect(outcome).toHaveTextContent('offset 7')
+  })
+
+  it('places by key as the Java client does unless librdkafka is chosen', async () => {
+    open(true, null)
+    vi.mocked(client.publishMessages).mockResolvedValue({ published: [{ partition: 0, offset: 1, error: 'refused' }], as_of: Date.now() })
+    await screen.findByRole('dialog')
+    expect(screen.getByLabelText('partitioner')).toHaveValue('java')
+    await userEvent.selectOptions(screen.getByLabelText('partitioner'), 'librdkafka')
+    await userEvent.type(screen.getByLabelText('value'), 'hello')
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled())
+    await confirm('Publish')
+    expect(client.publishMessages).toHaveBeenCalledWith('prod', 'orders', [
+      { key: null, value: 'hello', headers: [], partition: null },
+    ], 'librdkafka')
   })
 
   it('takes a JSON list, serialising object values, and names a parse error instead of sending', async () => {
@@ -78,7 +92,7 @@ describe('PublishDialog', () => {
       { key: 'a', value: '{"n":1}', headers: [], partition: null },
       { key: null, value: 'plain', headers: [], partition: null },
       { key: null, value: null, headers: [], partition: null },
-    ])
+    ], 'java')
     await userEvent.clear(list)
     await userEvent.paste('{"not": "a list"}')
     expect(screen.getByText(/must be a JSON array/)).toBeInTheDocument()

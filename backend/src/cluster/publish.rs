@@ -40,7 +40,7 @@ pub struct NewMessage {
     pub value: Option<String>,
     #[serde(default)]
     pub headers: Vec<NewHeader>,
-    /// `None` leaves the choice to the partitioner (by key hash, or round-robin).
+    /// `None` leaves the choice to the request's partitioner.
     #[serde(default)]
     pub partition: Option<i32>,
 }
@@ -49,6 +49,23 @@ pub struct NewMessage {
 pub struct NewHeader {
     pub key: String,
     pub value: String,
+}
+
+/// Which client's placement a keyed message without a partition gets. The Java
+/// client and librdkafka hash the same key to different partitions.
+#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Partitioner {
+    #[default]
+    Java,
+    Librdkafka,
+}
+
+fn librdkafka_partitioner_name(partitioner: Partitioner) -> &'static str {
+    match partitioner {
+        Partitioner::Java => "murmur2_random",
+        Partitioner::Librdkafka => "consistent_random",
+    }
 }
 
 /// Where one message landed, or why it did not — reported per message, so a
@@ -120,6 +137,7 @@ pub async fn publish(
     handle: Arc<ClusterHandle>,
     topic: String,
     messages: Vec<NewMessage>,
+    partitioner: Partitioner,
 ) -> Result<Vec<Published>, ApiError> {
     if messages.is_empty() {
         return Err(ApiError::bad_request("nothing to publish: no messages given"));
@@ -134,6 +152,7 @@ pub async fn publish(
     }
     let mut config = super::build_client_config(&handle.config);
     config.set("message.timeout.ms", PRODUCE_TIMEOUT.as_millis().to_string());
+    config.set("partitioner", librdkafka_partitioner_name(partitioner));
     let producer: FutureProducer = config
         .create()
         .map_err(|e| crate::error::from_kafka(&handle.name, "create producer", &e))?;

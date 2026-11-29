@@ -1,8 +1,7 @@
 import { useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { publishCheck, publishMessages } from '../api/client'
-import type { Published } from '../api/types'
-import type { NewMessage } from '../api/types'
+import type { NewMessage, Partitioner, Published } from '../api/types'
 import { DialogTitle } from './DialogTitle'
 import { ConfirmButton } from './ConfirmButton'
 
@@ -25,12 +24,13 @@ export function PublishDialog({ cluster, topic, onClose }: {
   const [tombstone, setTombstone] = useState(false)
   const [headersText, setHeadersText] = useState('')
   const [partitionText, setPartitionText] = useState('')
+  const [partitioner, setPartitioner] = useState<Partitioner>('java')
   const [listText, setListText] = useState('[\n  { "key": null, "value": "" }\n]')
 
   const parsed: { messages: NewMessage[]; error: string | null } =
     mode === 'single' ? singleMessage(key, value, tombstone, headersText, partitionText) : parseList(listText)
 
-  const send = useMutation({ mutationFn: (messages: NewMessage[]) => publishMessages(cluster, topic, messages) })
+  const send = useMutation({ mutationFn: (messages: NewMessage[]) => publishMessages(cluster, topic, messages, partitioner) })
   const blocked = check.data?.blocked ?? null
   const canPublish =
     check.data !== undefined && blocked === null && parsed.error === null && parsed.messages.length > 0 && !send.isPending
@@ -90,6 +90,13 @@ export function PublishDialog({ cluster, topic, onClose }: {
               <textarea aria-label="messages (JSON array)" value={listText} onChange={(e) => setListText(e.target.value)} rows={10} className={field} />
             </label>
           )}
+          <label className="block">
+            <span className="text-xs text-zinc-500">without a partition, a keyed message is placed as this client would</span>
+            <select aria-label="partitioner" value={partitioner} onChange={(e) => setPartitioner(e.target.value as Partitioner)} className={field}>
+              <option value="java">Java client (murmur2)</option>
+              <option value="librdkafka">librdkafka (crc32)</option>
+            </select>
+          </label>
           {parsed.error && <p className="text-red-600 dark:text-red-400">{parsed.error}</p>}
           <div className="flex items-center gap-2">
             <ConfirmButton

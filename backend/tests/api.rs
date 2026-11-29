@@ -2129,6 +2129,93 @@ async fn publish_writes_each_message_where_asked_and_the_timeline_reads_them_bac
     assert_eq!(matches[1]["value"], serde_json::Value::Null, "a tombstone: {}", matches[1]);
 }
 
+fn java_client_partition(key: &[u8], partitions: u32) -> u32 {
+    const M: u32 = 0x5bd1_e995;
+    let mut h: u32 = 0x9747_b28c ^ key.len() as u32;
+    let mut chunks = key.chunks_exact(4);
+    for chunk in &mut chunks {
+        let mut k = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).wrapping_mul(M);
+        k ^= k >> 24;
+        h = h.wrapping_mul(M) ^ k.wrapping_mul(M);
+    }
+    let tail = chunks.remainder();
+    if !tail.is_empty() {
+        for (i, byte) in tail.iter().enumerate() {
+            h ^= u32::from(*byte) << (8 * i);
+        }
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^= h >> 15;
+    (h & 0x7fff_ffff) % partitions
+}
+
+fn librdkafka_partition(key: &[u8], partitions: u32) -> u32 {
+    let mut crc = u32::MAX;
+    for byte in key {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc % partitions
+}
+
+#[test]
+fn the_reference_partitioners_match_their_published_vectors() {
+    assert_eq!(java_client_partition(b"21", u32::MAX), 0x7fff_ffff & (-973_932_308_i32 as u32));
+    assert_eq!(java_client_partition(b"foobar", u32::MAX), 0x7fff_ffff & (-790_332_482_i32 as u32));
+    assert_eq!(librdkafka_partition(b"123456789", u32::MAX), 0xcbf4_3926);
+}
+
+async fn partitions_keys_land_on(state: &arne::state::AppState, topic: &str, partitioner: Option<&str>, keys: &[String]) -> Vec<u32> {
+    let messages: Vec<serde_json::Value> =
+        keys.iter().map(|key| json!({ "key": key, "value": "v", "headers": [] })).collect();
+    let mut request = json!({ "messages": messages });
+    if let Some(partitioner) = partitioner {
+        request["partitioner"] = json!(partitioner);
+    }
+    let (status, body) =
+        post_json(app(state.clone()), &format!("/api/clusters/test/topics/{topic}/publish"), request).await;
+    assert_eq!(status, 200, "{body}");
+    body["published"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|published| published["partition"].as_u64().unwrap_or_else(|| panic!("{body}")) as u32)
+        .collect()
+}
+
+#[tokio::test]
+async fn publish_places_keyed_messages_as_the_chosen_client_would_and_as_java_by_default() {
+    let bootstrap = start_kafka().await;
+    create_topic(&bootstrap, "publish-partitioner-topic", 12).await;
+    let state = state_editable(&bootstrap);
+    let keys: Vec<String> = (0..16).map(|n| format!("order-{n}")).collect();
+    let as_java: Vec<u32> = keys.iter().map(|key| java_client_partition(key.as_bytes(), 12)).collect();
+    let as_librdkafka: Vec<u32> = keys.iter().map(|key| librdkafka_partition(key.as_bytes(), 12)).collect();
+    assert_ne!(as_java, as_librdkafka, "the keys must tell the two strategies apart");
+
+    let topic = "publish-partitioner-topic";
+    assert_eq!(partitions_keys_land_on(&state, topic, None, &keys).await, as_java, "no choice means java");
+    assert_eq!(partitions_keys_land_on(&state, topic, Some("java"), &keys).await, as_java);
+    assert_eq!(partitions_keys_land_on(&state, topic, Some("librdkafka"), &keys).await, as_librdkafka);
+}
+
+#[tokio::test]
+async fn publish_refuses_a_partitioner_it_does_not_know() {
+    let bootstrap = start_kafka().await;
+    create_topic(&bootstrap, "publish-unknown-partitioner-topic", 1).await;
+    let (status, _) = post_json(
+        app(state_editable(&bootstrap)),
+        "/api/clusters/test/topics/publish-unknown-partitioner-topic/publish",
+        json!({ "partitioner": "sarama", "messages": [{ "key": "k", "value": "v" }] }),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+}
+
 #[tokio::test]
 async fn publish_is_refused_on_a_topic_whose_subject_holds_a_schema() {
     let bootstrap = start_kafka().await;

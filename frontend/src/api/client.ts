@@ -1,6 +1,6 @@
 import type {
   ClustersResponse, GroupDetail, GroupList, Overview, CompatibilityLevel, CompatibilityResult, RegistrySettings, SchemaIdSubject, SubjectDetail, SubjectList, SubjectStrategyInfo,
-  Throughput, TopicConsumers, TopicDetail, TopicList, GroupLagBatch, ResetPreview, ResetOffset, PublishCheck, Published, NewMessage,
+  Throughput, TopicConsumers, TopicDetail, TopicList, GroupLagBatch, ResetPreview, ResetOffset, PublishCheck, Published, NewMessage, Partitioner,
 } from './types'
 
 export class ApiError extends Error {
@@ -94,5 +94,5 @@ export const resetOffsets = (c: string, g: string, offsets: ResetOffset[]) =>
 
 export const publishCheck = (c: string, t: string, signal?: AbortSignal) =>
   fetchJson<PublishCheck>(`/api/clusters/${enc(c)}/topics/${enc(t)}/publish-check`, signal)
-export const publishMessages = (c: string, t: string, messages: NewMessage[]) =>
-  fetchJson<{ published: Published[]; as_of: number }>(`/api/clusters/${enc(c)}/topics/${enc(t)}/publish`, undefined, { messages })
+export const publishMessages = (c: string, t: string, messages: NewMessage[], partitioner: Partitioner) =>
+  fetchJson<{ published: Published[]; as_of: number }>(`/api/clusters/${enc(c)}/topics/${enc(t)}/publish`, undefined, { messages, partitioner })
