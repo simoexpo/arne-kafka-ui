@@ -53,12 +53,25 @@ pub struct NewHeader {
 
 /// Which client's placement a keyed message without a partition gets. The Java
 /// client and librdkafka hash the same key to different partitions.
-#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Partitioner {
-    #[default]
     Java,
     Librdkafka,
+}
+
+pub fn partitioner_named(name: Option<&serde_json::Value>) -> Result<Partitioner, ApiError> {
+    let unknown = |shown: String| {
+        ApiError::bad_request(format!("unknown partitioner {shown}: expected 'java' or 'librdkafka'"))
+    };
+    match name {
+        None => Ok(Partitioner::Java),
+        Some(serde_json::Value::String(name)) => match name.as_str() {
+            "java" => Ok(Partitioner::Java),
+            "librdkafka" => Ok(Partitioner::Librdkafka),
+            other => Err(unknown(format!("'{other}'"))),
+        },
+        Some(not_a_name) => Err(unknown(not_a_name.to_string())),
+    }
 }
 
 fn librdkafka_partitioner_name(partitioner: Partitioner) -> &'static str {

@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { publishCheck, publishMessages } from '../api/client'
 import type { NewMessage, Partitioner, Published } from '../api/types'
+import { headerLines, parseHeaderLines } from '../lib/headerLines'
 import { DialogTitle } from './DialogTitle'
 import { ConfirmButton } from './ConfirmButton'
 
@@ -12,19 +13,20 @@ type Mode = 'single' | 'list'
 // first — one whose subject holds a schema gets the reason and no way to
 // send. A publish that delivered everything is handed to `onPublished`; one
 // that did not stays here and says which messages failed.
-export function PublishDialog({ cluster, topic, onClose, onPublished }: {
+export function PublishDialog({ cluster, topic, onClose, onPublished, prefill }: {
   cluster: string
   topic: string
   onClose: () => void
   onPublished: (published: Published[]) => void
+  prefill?: NewMessage
 }) {
   const check = useQuery({ queryKey: ['publish-check', cluster, topic], queryFn: ({ signal }) => publishCheck(cluster, topic, signal) })
   const [mode, setMode] = useState<Mode>('single')
-  const [key, setKey] = useState('')
-  const [value, setValue] = useState('')
-  const [tombstone, setTombstone] = useState(false)
-  const [headersText, setHeadersText] = useState('')
-  const [partitionText, setPartitionText] = useState('')
+  const [key, setKey] = useState(prefill?.key ?? '')
+  const [value, setValue] = useState(prefill?.value ?? '')
+  const [tombstone, setTombstone] = useState(prefill !== undefined && prefill.value === null)
+  const [headersText, setHeadersText] = useState(headerLines(prefill?.headers ?? []))
+  const [partitionText, setPartitionText] = useState(prefill?.partition?.toString() ?? '')
   const [partitioner, setPartitioner] = useState<Partitioner>('java')
   const [listText, setListText] = useState('[\n  { "key": null, "value": "" }\n]')
 
@@ -134,12 +136,8 @@ function Outcome({ index, outcome }: { index: number; outcome: Published }) {
 }
 
 function singleMessage(key: string, value: string, tombstone: boolean, headersText: string, partitionText: string) {
-  const headers: { key: string; value: string }[] = []
-  for (const line of headersText.split('\n').map((l) => l.trim()).filter(Boolean)) {
-    const eq = line.indexOf('=')
-    if (eq <= 0) return { messages: [], error: `header '${line}' is not key=value` }
-    headers.push({ key: line.slice(0, eq).trim(), value: line.slice(eq + 1) })
-  }
+  const { headers, error } = parseHeaderLines(headersText)
+  if (error !== null) return { messages: [], error }
   let partition: number | null = null
   if (partitionText.trim() !== '') {
     partition = Number(partitionText)

@@ -95,7 +95,7 @@ pub async fn publish_check(
 pub struct PublishBody {
     pub messages: Vec<crate::cluster::publish::NewMessage>,
     #[serde(default)]
-    pub partitioner: crate::cluster::publish::Partitioner,
+    pub partitioner: Option<serde_json::Value>,
 }
 
 pub async fn publish(
@@ -104,7 +104,8 @@ pub async fn publish(
     Json(body): Json<PublishBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let handle = state.registry.get(&cluster)?;
-    let published = crate::cluster::publish::publish(handle, topic, body.messages, body.partitioner).await?;
+    let partitioner = crate::cluster::publish::partitioner_named(body.partitioner.as_ref())?;
+    let published = crate::cluster::publish::publish(handle, topic, body.messages, partitioner).await?;
     Ok(Json(serde_json::json!({
         "published": published,
         "as_of": crate::util::now_ms(),

@@ -16,6 +16,39 @@ const msg = (overrides: Partial<MessageOut> = {}): MessageOut => ({
 })
 
 describe('MessageRow', () => {
+  it('offers to republish an expanded message, without collapsing it', async () => {
+    const onRepublish = vi.fn()
+    const onToggle = vi.fn()
+    const message = msg()
+    render(<MessageRow message={message} expanded onToggle={onToggle} onRepublish={onRepublish} />)
+    await userEvent.click(screen.getByRole('button', { name: 'Republish' }))
+    expect(onRepublish).toHaveBeenCalledWith(message)
+    expect(onToggle).not.toHaveBeenCalled()
+  })
+
+  it('has no republish button where publishing is not offered, nor on a collapsed row', () => {
+    const { rerender } = render(<MessageRow message={msg()} expanded onToggle={() => {}} />)
+    expect(screen.queryByRole('button', { name: 'Republish' })).not.toBeInTheDocument()
+    rerender(<MessageRow message={msg()} expanded={false} onToggle={() => {}} onRepublish={() => {}} />)
+    expect(screen.queryByRole('button', { name: 'Republish' })).not.toBeInTheDocument()
+  })
+
+  it('disables republishing a message with a binary header, naming the header', () => {
+    const lossy = msg({ headers: [{ key: 'span', value: '\ufffd\u0001' }] })
+    render(<MessageRow message={lossy} expanded onToggle={() => {}} onRepublish={() => {}} />)
+    const button = screen.getByRole('button', { name: 'Republish' })
+    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('title', "the header 'span' is not text: what is shown is not the bytes that were written")
+  })
+
+  it('disables republishing a message whose value is not text, saying why', () => {
+    const binary = msg({ value: { encoding: 'bytes', text: 'AAEC', schema_id: null, error: null } })
+    render(<MessageRow message={binary} expanded onToggle={() => {}} onRepublish={() => {}} />)
+    const button = screen.getByRole('button', { name: 'Republish' })
+    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('title', 'the value is bytes: what is shown is not the bytes that were written')
+  })
+
   it('shows offset, key and value preview collapsed', () => {
     render(<MessageRow message={msg()} expanded={false} onToggle={() => {}} />)
     expect(screen.getByText('p2·1337')).toBeInTheDocument()

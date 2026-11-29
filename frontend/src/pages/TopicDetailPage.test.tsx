@@ -1,5 +1,6 @@
+import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { screen, within } from '@testing-library/react'
+import { act, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { renderWithRouter } from '../test/utils'
 import { FakeEventSource } from '../test/fake-event-source'
@@ -66,6 +67,53 @@ describe('TopicDetailView', () => {
     await vi.waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Publish' })).toBeEnabled())
     await confirmPublish()
     expect(await screen.findByText('published 1 message at p1·40')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('republishes a message from the list through the publish window, filled with it', async () => {
+    vi.mocked(client.getTopicDetail).mockResolvedValue(detail)
+    await renderWithRouter(<TopicDetailView cluster="prod" topic="orders" />)
+    await vi.waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0))
+    await act(async () => {
+      FakeEventSource.instances[0].emit('match', {
+        partition: 0, offset: 41, timestamp_ms: 1_754_900_000_000,
+        key: { encoding: 'utf8', text: 'order-42', schema_id: null, error: null },
+        value: { encoding: 'utf8', text: 'paid', schema_id: null, error: null },
+        headers: [],
+      })
+      FakeEventSource.instances[0].emit('page_end', { cursor: null, exhausted: true })
+    })
+    await userEvent.click(await screen.findByTestId('message-row-toggle'))
+    await userEvent.click(screen.getByRole('button', { name: 'Republish' }))
+    const dialog = screen.getByRole('dialog', { name: 'publish messages' })
+    expect(within(dialog).getByLabelText('key')).toHaveValue('order-42')
+    expect(within(dialog).getByLabelText('value')).toHaveValue('paid')
+  })
+
+  it('drops the publish confirmation and an open publish window when the page moves to another topic', async () => {
+    vi.mocked(client.getTopicDetail).mockResolvedValue(detail)
+    vi.mocked(client.publishMessages).mockResolvedValue({ published: [{ partition: 1, offset: 40, error: null }], as_of: Date.now() })
+    function TwoTopics() {
+      const [topic, setTopic] = useState('orders')
+      return (
+        <>
+          <button type="button" onClick={() => setTopic('payments')}>go to payments</button>
+          <button type="button" onClick={() => setTopic('refunds')}>go to refunds</button>
+          <TopicDetailView cluster="prod" topic={topic} />
+        </>
+      )
+    }
+    await renderWithRouter(<TwoTopics />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Publish' }))
+    await userEvent.type(screen.getByLabelText('value'), 'hello')
+    await vi.waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Publish' })).toBeEnabled())
+    await confirmPublish()
+    expect(await screen.findByText('published 1 message at p1·40')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'go to payments' }))
+    expect(screen.queryByText('published 1 message at p1·40')).not.toBeInTheDocument()
+    await userEvent.click(await screen.findByRole('button', { name: 'Publish' }))
+    expect(screen.getByRole('dialog', { name: 'publish messages' })).toHaveTextContent('payments')
+    await userEvent.click(screen.getByRole('button', { name: 'go to refunds' }))
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 

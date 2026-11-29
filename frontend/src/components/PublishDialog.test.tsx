@@ -64,6 +64,29 @@ describe('PublishDialog', () => {
     await vi.waitFor(() => expect(onPublished).toHaveBeenCalledWith([{ partition: 2, offset: 7, error: null }]))
   })
 
+  it('opens filled with the message being republished and sends it as shown', async () => {
+    onPublished.mockClear()
+    vi.mocked(client.publishCheck).mockResolvedValue({ editable: true, schema: { key: null, value: null }, blocked: null, as_of: Date.now() })
+    vi.mocked(client.publishMessages).mockResolvedValue({ published: [{ partition: 0, offset: 9, error: null }], as_of: Date.now() })
+    const prefill = { key: 'order-42', value: '{"total": 99}', headers: [{ key: 'trace-id', value: 'abc' }, { key: 'source', value: 'a=b' }], partition: null }
+    renderWithQuery(<PublishDialog cluster="prod" topic="orders" onClose={() => {}} onPublished={onPublished} prefill={prefill} />)
+    await screen.findByRole('dialog')
+    expect(screen.getByLabelText('key')).toHaveValue('order-42')
+    expect(screen.getByLabelText('value')).toHaveValue('{"total": 99}')
+    expect(screen.getByLabelText('headers')).toHaveValue('trace-id=abc\nsource=a=b')
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled())
+    await confirm('Publish')
+    expect(client.publishMessages).toHaveBeenCalledWith('prod', 'orders', [prefill], 'java')
+  })
+
+  it('opens on a tombstone when the message being republished has no value', async () => {
+    vi.mocked(client.publishCheck).mockResolvedValue({ editable: true, schema: { key: null, value: null }, blocked: null, as_of: Date.now() })
+    renderWithQuery(<PublishDialog cluster="prod" topic="orders" onClose={() => {}} onPublished={() => {}} prefill={{ key: 'order-42', value: null, headers: [], partition: null }} />)
+    await screen.findByRole('dialog')
+    expect(screen.getByLabelText('tombstone (null value)')).toBeChecked()
+    expect(screen.getByLabelText('value')).toBeDisabled()
+  })
+
   it('stays open saying which message was not delivered', async () => {
     open(true, null)
     vi.mocked(client.publishMessages).mockResolvedValue({

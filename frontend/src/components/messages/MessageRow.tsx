@@ -1,6 +1,7 @@
 import type { KeyboardEvent } from 'react'
 import type { MessageOut } from '../../api/types'
 import { formatTimestamp } from '../../lib/format'
+import { republishable } from '../../lib/republish'
 import { useTimeDisplayMode } from '../../lib/timeDisplayMode'
 import { EncodingBadge } from './EncodingBadge'
 import { PayloadView } from './PayloadView'
@@ -12,6 +13,7 @@ export function MessageRow({
   expanded,
   onToggle,
   cluster,
+  onRepublish,
 }: {
   message: MessageOut
   tsInverted?: boolean
@@ -31,6 +33,7 @@ export function MessageRow({
   // of starting over.
   expanded: boolean
   onToggle: () => void
+  onRepublish?: (message: MessageOut) => void
 }) {
   const timeDisplayMode = useTimeDisplayMode()
   const ts = message.timestamp_ms === null ? '—' : formatTimestamp(message.timestamp_ms, timeDisplayMode)
@@ -136,6 +139,19 @@ export function MessageRow({
           <div>
             <PayloadView payload={message.value} label="value" cluster={cluster} />
           </div>
+          {onRepublish && (
+            <div className="md:col-span-2">
+              <button
+                type="button"
+                disabled={republishable(message).refusal !== null}
+                title={republishable(message).refusal ?? undefined}
+                onClick={() => onRepublish(message)}
+                className="rounded border border-line-strong px-3 py-1 font-sans text-sm hover:bg-raised disabled:opacity-50"
+              >
+                Republish
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

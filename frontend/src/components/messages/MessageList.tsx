@@ -71,9 +71,10 @@ export const MessageList = forwardRef<
     onToggleExpand?: (partition: number, offset: number) => void
     // Enables the schema-id link in expanded payload headings.
     cluster?: string
+    onRepublish?: (message: MessageOut) => void
   }
 >(function MessageList(
-  { messages, onScroll, jumpTarget, expandedKeys = NO_EXPANDED_KEYS, onToggleExpand = noopToggleExpand, cluster },
+  { messages, onScroll, jumpTarget, expandedKeys = NO_EXPANDED_KEYS, onToggleExpand = noopToggleExpand, cluster, onRepublish },
   ref,
 ) {
   const parentRef = useRef<HTMLDivElement>(null)
@@ -180,6 +181,7 @@ export const MessageList = forwardRef<
                 expanded={expandedKeys.has(key)}
                 onToggle={() => onToggleExpand(m.partition, m.offset)}
                 cluster={cluster}
+                onRepublish={onRepublish}
               />
             </div>
           )

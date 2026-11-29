@@ -2200,6 +2200,14 @@ async fn publish_places_keyed_messages_as_the_chosen_client_would_and_as_java_by
     let topic = "publish-partitioner-topic";
     assert_eq!(partitions_keys_land_on(&state, topic, None, &keys).await, as_java, "no choice means java");
     assert_eq!(partitions_keys_land_on(&state, topic, Some("java"), &keys).await, as_java);
+    let (status, body) = post_json(
+        app(state.clone()),
+        &format!("/api/clusters/test/topics/{topic}/publish"),
+        json!({ "partitioner": null, "messages": [{ "key": keys[0], "value": "v" }] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["published"][0]["partition"], as_java[0], "null means java: {body}");
     assert_eq!(partitions_keys_land_on(&state, topic, Some("librdkafka"), &keys).await, as_librdkafka);
 }
 
@@ -2207,13 +2215,25 @@ async fn publish_places_keyed_messages_as_the_chosen_client_would_and_as_java_by
 async fn publish_refuses_a_partitioner_it_does_not_know() {
     let bootstrap = start_kafka().await;
     create_topic(&bootstrap, "publish-unknown-partitioner-topic", 1).await;
-    let (status, _) = post_json(
+    let (status, body) = post_json(
         app(state_editable(&bootstrap)),
         "/api/clusters/test/topics/publish-unknown-partitioner-topic/publish",
         json!({ "partitioner": "sarama", "messages": [{ "key": "k", "value": "v" }] }),
     )
     .await;
-    assert!(status.is_client_error(), "{status}");
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "bad_request", "{body}");
+    assert_eq!(body["message"], "unknown partitioner 'sarama': expected 'java' or 'librdkafka'", "{body}");
+
+    let (status, body) = post_json(
+        app(state_editable(&bootstrap)),
+        "/api/clusters/test/topics/publish-unknown-partitioner-topic/publish",
+        json!({ "partitioner": 5, "messages": [{ "key": "k", "value": "v" }] }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "bad_request", "{body}");
+    assert_eq!(body["message"], "unknown partitioner 5: expected 'java' or 'librdkafka'", "{body}");
 }
 
 #[tokio::test]

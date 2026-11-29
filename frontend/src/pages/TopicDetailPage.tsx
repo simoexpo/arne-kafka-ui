@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useParams } from '@tanstack/react-router'
 import { getTopicDetail } from '../api/client'
 import { useClusters } from '../layout/AppShell'
-import type { Published } from '../api/types'
+import type { MessageOut, NewMessage, Published } from '../api/types'
 import { PublishDialog } from '../components/PublishDialog'
 import { PublishedNotice } from '../components/PublishedNotice'
 import { CopyButton } from '../components/CopyButton'
@@ -14,15 +14,24 @@ import { ConfigTab } from './ConfigTab'
 import { ConsumersTab } from './ConsumersTab'
 import { Timeline } from './timeline/Timeline'
 import { useTabParam } from '../lib/useTabParam'
+import { republishable } from '../lib/republish'
 
 const TABS = ['Messages', 'Partitions', 'Activity', 'Config'] as const
 type Tab = (typeof TABS)[number]
 
 export function TopicDetailView({ cluster, topic }: { cluster: string; topic: string }) {
+  return <TopicDetail key={`${cluster}/${topic}`} cluster={cluster} topic={topic} />
+}
+
+function TopicDetail({ cluster, topic }: { cluster: string; topic: string }) {
   const [tab, setTab] = useTabParam<Tab>(TABS, 'Messages')
-  const [publishing, setPublishing] = useState(false)
+  const [publishing, setPublishing] = useState<{ prefill?: NewMessage } | null>(null)
   const [lastPublished, setLastPublished] = useState<Published[] | null>(null)
   const forgetLastPublished = useCallback(() => setLastPublished(null), [])
+  const republish = useCallback((source: MessageOut) => {
+    const { message } = republishable(source)
+    if (message !== null) setPublishing({ prefill: message })
+  }, [])
   const connection = useClusters().data?.clusters.find((c) => c.name === cluster)
   const detail = useQuery({
     queryKey: ['topic', cluster, topic],
@@ -51,7 +60,7 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
         {detail.data && connection?.actions.publish && (
           <button
             type="button"
-            onClick={() => setPublishing(true)}
+            onClick={() => setPublishing({})}
             className="ml-auto rounded border border-line-strong px-3 py-1 text-sm hover:bg-raised"
           >
             Publish
@@ -62,9 +71,10 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
         <PublishDialog
           cluster={cluster}
           topic={topic}
-          onClose={() => setPublishing(false)}
+          prefill={publishing.prefill}
+          onClose={() => setPublishing(null)}
           onPublished={(published) => {
-            setPublishing(false)
+            setPublishing(null)
             setLastPublished(published)
           }}
         />
@@ -87,15 +97,12 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
         ))}
       </div>
       <div className="min-h-0 flex-1">
-        {/* Keyed on cluster/topic so switching topics mounts a fresh
-            Timeline (fresh timelineStore + page/tail streams) instead of
-            reusing stale state across topics. */}
         {tab === 'Messages' && (
           <Timeline
-            key={`${cluster}/${topic}`}
             cluster={cluster}
             topic={topic}
             partitionIds={detail.data?.partitions.map((p) => p.id)}
+            onRepublish={connection?.actions.publish ? republish : undefined}
           />
         )}
         {tab === 'Partitions' && (

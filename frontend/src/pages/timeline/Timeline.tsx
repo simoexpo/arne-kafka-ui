@@ -83,9 +83,11 @@ export function Timeline({
   topic,
   windowCap,
   partitionIds,
+  onRepublish,
 }: {
   cluster: string
   topic: string
+  onRepublish?: (message: MessageOut) => void
   // Test-only override of the store's default 2000-row cap: production
   // code never passes this. It exists purely so the sliding-window property
   // walk and the window-cap-honesty tests can force top/bottom trims with a
@@ -1068,6 +1070,7 @@ export function Timeline({
           jumpTarget={jumpTarget}
           expandedKeys={inspectionsRef.current}
           onToggleExpand={handleToggleExpand}
+          onRepublish={onRepublish}
         />
       </Panel>
       {continueDirection === 'back' ? (
