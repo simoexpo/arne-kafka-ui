@@ -4,6 +4,7 @@ import { TimeZoneToggle } from '../../components/TimeZoneToggle'
 
 export function TimelineHeader({
   rangeLabel,
+  messageCount,
   bufferCount,
   bufferCapped,
   attached,
@@ -15,6 +16,7 @@ export function TimelineHeader({
   onPlayPauseClick,
 }: {
   rangeLabel: string
+  messageCount: number
   bufferCount: number
   bufferCapped: boolean
   attached: boolean
@@ -27,9 +29,16 @@ export function TimelineHeader({
 }) {
   return (
     <div className="flex items-center justify-between">
-      <h2 className="text-sm font-medium text-zinc-500 dark:text-zinc-400" data-testid="window-range">
-        {rangeLabel}
-      </h2>
+      <div className="flex items-baseline gap-2">
+        <h2 className="text-sm font-medium text-zinc-500 dark:text-zinc-400" data-testid="window-range">
+          {rangeLabel}
+        </h2>
+        {messageCount > 0 && (
+          <span className="text-xs text-zinc-400 dark:text-zinc-500" data-testid="message-count" title="messages received in this view">
+            {messageCount.toLocaleString('en-US')} {messageCount === 1 ? 'message' : 'messages'}
+          </span>
+        )}
+      </div>
       {/* Owner feedback (stability): the pill/live-dot are the VOLATILE
           members of this cluster — they pop in and out with network
           activity, which used to shove the clickable controls (play/pause,

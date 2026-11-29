@@ -151,4 +151,24 @@ describe('createFieldPathMemory', () => {
 
     expect(memory.sortedPaths()).toEqual(['a', 'c'])
   })
+
+  it('remembers at most 1000 fields even when the loaded rows carry more', () => {
+    const memory = createFieldPathMemory()
+    const fields = Array.from({ length: 1001 }, (_, i) => `"f${i}":1`).join(',')
+
+    memory.readNextBatch([row(`{${fields}}`)])
+
+    expect(memory.sortedPaths()).toHaveLength(1000)
+  })
+
+  it('a list replaced before it was read to the end keeps what was read and reads the new list', () => {
+    const memory = createFieldPathMemory()
+    const manyRows = Array.from({ length: 200 }, () => row('{"common":1}'))
+    memory.readNextBatch([...manyRows, row('{"never-read":1}')])
+
+    const rowsLeft = memory.readNextBatch([row('{"replacement":1}')])
+
+    expect(rowsLeft).toBe(false)
+    expect(memory.sortedPaths()).toEqual(['common', 'replacement'])
+  })
 })

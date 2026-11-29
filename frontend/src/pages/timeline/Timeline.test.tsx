@@ -242,7 +242,7 @@ describe('Timeline', () => {
   // slides. Follow-up owner feedback (same day): the date must never be
   // omitted, even within one day ("having just the time could be
   // misleading") — shown once, shared, when both ends fall on the same day.
-  it('header shows the loaded window as a compact oldest -> newest range with its date, not a raw count', async () => {
+  it('header shows the loaded window as a compact oldest -> newest range with its date', async () => {
     mockTail()
     render(<Timeline cluster="prod" topic="orders" />)
     await emit(0, 'match', mk(2, { timestamp_ms: 1_704_067_265_000 })) // newest (top): 2024-01-01T00:01:05Z
@@ -250,7 +250,6 @@ describe('Timeline', () => {
     await emit(0, 'page_end', { cursor: cur({ 0: 1 }), exhausted: false })
 
     expect(screen.getByTestId('window-range')).toHaveTextContent('2024-01-01 00:00 → 00:01 UTC')
-    expect(screen.queryByText(/^\d+ messages$/)).not.toBeInTheDocument()
   })
 
   // UTC/local display toggle (owner ruling 2026-08-15): the header's own

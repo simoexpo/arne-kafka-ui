@@ -6,6 +6,7 @@ import type { MessageListHandle } from '../../components/messages/MessageList'
 import { Panel } from '../../components/Panel'
 import { describeError } from '../../api/errors'
 import { createFieldPathMemory } from '../../lib/fieldPaths'
+import { createMessageCounter } from '../../lib/timeline/messageCounter'
 import { isAwaitingFilterValue, isIncompleteFieldExpression, parseFilterQuery, refinesFilter, type FilterQueryApi } from '../../lib/filterQuery'
 import { proposalsAreOptional, proposalsFor } from '../../lib/filterProposals'
 import { formatWindowRange } from '../../lib/format'
@@ -77,6 +78,11 @@ export function Timeline({
   // whenever cluster/topic changes, so a fresh store per mount is correct —
   // no reset-on-prop-change logic needed here.
   const storeRef = useRef(createSlidingWindowStore(windowCap))
+  const messageCounterRef = useRef(createMessageCounter())
+  const insertLiveMessages = useCallback((messages: MessageOut[]) => {
+    messageCounterRef.current.add(messages)
+    return storeRef.current.insertLive(messages)
+  }, [])
   const [, bump] = useReducer((c: number) => c + 1, 0)
   // The store's edge cursor a given direction reads FROM next: 'back'
   // reads older rows, which live at the store's 'bottom' edge; 'forward'
@@ -279,6 +285,7 @@ export function Timeline({
   // would close over a stale value there.
   const pauseReasonRef = useRef<PauseReason>('none')
   const liveBufferRef = useRef(createLiveBuffer(BUFFER_CAP))
+  const listMissesDroppedLiveMessagesRef = useRef(false)
 
   // Inspection pause + expansion identity ownership (fix:
   // expansion state survives virtualization, owned by identity): Timeline is
@@ -315,6 +322,15 @@ export function Timeline({
   const bottomTrimmedSinceRef = useRef(false)
   const topTrimmedSinceRef = useRef(false)
 
+  const drainLiveBuffer = useCallback(() => {
+    const receivedWhilePaused = liveBufferRef.current.received
+    const drained = liveBufferRef.current.drain()
+    const droppedCount = receivedWhilePaused - drained.length
+    messageCounterRef.current.addDroppedWhilePaused(droppedCount)
+    if (droppedCount > 0) listMissesDroppedLiveMessagesRef.current = true
+    return drained
+  }, [])
+
   // A row trimmed off the window can never be closed by a click again: its
   // inspection left open would pause live forever.
   const closeInspectionsOfMissingRows = useCallback(() => {
@@ -347,21 +363,21 @@ export function Timeline({
         if (decision.flush) {
           // Not flushBuffer: it depends on noteOutcome, so neither could be
           // declared before the other.
-          const drained = liveBufferRef.current.drain()
-          if (drained.length > 0) noteOutcome(storeRef.current.insertLive(drained))
+          const drained = drainLiveBuffer()
+          if (drained.length > 0) noteOutcome(insertLiveMessages(drained))
         }
         pauseReasonRef.current = decision.pause
       }
     },
-    [setAttached, closeInspectionsOfMissingRows],
+    [setAttached, closeInspectionsOfMissingRows, insertLiveMessages, drainLiveBuffer],
   )
 
   const flushBuffer = useCallback(() => {
-    const drained = liveBufferRef.current.drain()
+    const drained = drainLiveBuffer()
     if (drained.length > 0) {
-      noteOutcome(storeRef.current.insertLive(drained))
+      noteOutcome(insertLiveMessages(drained))
     }
-  }, [noteOutcome])
+  }, [noteOutcome, insertLiveMessages, drainLiveBuffer])
 
   const resumeLiveAfterLastInspection = useCallback(() => {
     const decision = nextPause(
@@ -488,6 +504,7 @@ export function Timeline({
             }
           }
           pageRowsRef.current.push(...msgs)
+          messageCounterRef.current.add(msgs)
           // No store COMMIT here (unlike an old per-batch
           // `store.insert` design): a page's rows are committed to the store
           // ATOMICALLY, once, by `onPageEnd` below via `insertPage` — the
@@ -655,9 +672,11 @@ export function Timeline({
   const resetWindow = useCallback(
     (nextJumpTarget: { partition: number; offset: number } | null) => {
       storeRef.current.clear()
+      messageCounterRef.current.restart([])
       pendingAnchorRef.current = null
       setJumpTarget(nextJumpTarget)
       liveBufferRef.current.clear()
+      listMissesDroppedLiveMessagesRef.current = false
       bottomTrimmedSinceRef.current = false
       topTrimmedSinceRef.current = false
       // The whole window is gone — any open inspection is gone with it
@@ -706,6 +725,7 @@ export function Timeline({
       pendingAnchorRef.current = null
       setJumpTarget(null)
       storeRef.current.retain(predicate)
+      messageCounterRef.current.restart(storeRef.current.rows())
       liveBufferRef.current.retain(predicate)
       if (closeInspectionsOfMissingRows().lastInspectionClosedAtTop) resumeLiveAfterLastInspection()
       const pageStillFull = storeRef.current.rows().length >= PAGE_LIMIT
@@ -729,9 +749,11 @@ export function Timeline({
     (text: string) => {
       const parsed = parseFilterQuery(text)
       const loadedUnder = activeFilterApiRef.current
+      const liveMessagesWereDropped = liveBufferRef.current.overflowed || listMissesDroppedLiveMessagesRef.current
       const loadedWindowHoldsEveryMatch =
         parsed.api !== null &&
         attachedRef.current &&
+        !liveMessagesWereDropped &&
         storeRef.current.edges().bottom !== null &&
         (loadedUnder === null || refinesFilter(loadedUnder, parsed.api))
       predicateRef.current = parsed.predicate
@@ -889,7 +911,7 @@ export function Timeline({
   // own attachment has been confirmed (see its own comment above), so this branch can never reach a detached store —
   // `insertLive`'s throw precondition is structurally unreachable from this call site (see Timeline.test.tsx's "a
   // live message arriving between a jump-to-now click and its page landing buffers instead of throwing").
-  const handleLiveInsert = useCallback((m: MessageOut) => noteOutcome(storeRef.current.insertLive([m])), [noteOutcome])
+  const handleLiveInsert = useCallback((m: MessageOut) => noteOutcome(insertLiveMessages([m])), [noteOutcome, insertLiveMessages])
   const handleLiveBuffer = useCallback((m: MessageOut) => liveBufferRef.current.push(m), [])
   const { alive: live, error: tailError } = useLiveTail(cluster, topic, {
     predicateRef,
@@ -1189,6 +1211,7 @@ export function Timeline({
         rangeLabel={
           rows.length === 0 ? 'no messages loaded' : formatWindowRange(rows.at(-1)!.timestamp_ms, rows[0].timestamp_ms, timeDisplayMode)
         }
+        messageCount={messageCounterRef.current.count()}
         bufferCount={liveBufferRef.current.received}
         bufferCapped={liveBufferRef.current.overflowed}
         attached={attached}

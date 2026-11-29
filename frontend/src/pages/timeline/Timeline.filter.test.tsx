@@ -969,6 +969,63 @@ describe('Timeline filter box: a window loaded unfiltered is narrowed in place',
     )
   })
 
+  it('a list that lost live messages to a full pause buffer is read again, never narrowed', async () => {
+    const tail = mockTail()
+    await mountWithRows([keyed(2, 'foo'), keyed(1, 'bar')], { cursor: cur({ 0: 1 }), exhausted: false })
+    fireEvent.click(screen.getByTestId('play-pause-toggle'))
+    await act(async () => {
+      for (let offset = 3; offset <= 503; offset++) tail.handlers().onMessage(keyed(offset, 'foo'))
+    })
+
+    typeFilter('key:foo')
+    await settle()
+
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(
+      '/api/clusters/prod/topics/orders/timeline?direction=back&limit=100&anchor=latest&filter=key_contains&q=foo',
+    )
+    expect(screen.queryByTestId('message-count')).not.toBeInTheDocument()
+  })
+
+  it('a list still missing the live messages a full pause buffer dropped is read again after resume too', async () => {
+    const tail = mockTail()
+    await mountWithRows([keyed(2, 'foo'), keyed(1, 'bar')], { cursor: cur({ 0: 1 }), exhausted: false })
+    fireEvent.click(screen.getByTestId('play-pause-toggle'))
+    await act(async () => {
+      for (let offset = 3; offset <= 503; offset++) tail.handlers().onMessage(keyed(offset, 'foo'))
+    })
+    fireEvent.click(screen.getByTestId('play-pause-toggle'))
+
+    typeFilter('key:foo')
+    await settle()
+
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(
+      '/api/clusters/prod/topics/orders/timeline?direction=back&limit=100&anchor=latest&filter=key_contains&q=foo',
+    )
+  })
+
+  it('once re-read, the list has no missing live messages and a refining filter narrows it in place again', async () => {
+    const tail = mockTail()
+    await mountWithRows([keyed(2, 'foo'), keyed(1, 'bar')], { cursor: cur({ 0: 1 }), exhausted: false })
+    fireEvent.click(screen.getByTestId('play-pause-toggle'))
+    await act(async () => {
+      for (let offset = 3; offset <= 503; offset++) tail.handlers().onMessage(keyed(offset, 'foo'))
+    })
+    fireEvent.click(screen.getByTestId('play-pause-toggle'))
+    typeFilter('key:foo')
+    await settle()
+    const reread = FakeEventSource.instances.length - 1
+    await emit(reread, 'match', keyed(503, 'food'))
+    await emit(reread, 'match', keyed(502, 'foo'))
+    await emit(reread, 'page_end', { cursor: cur({ 0: 502 }), exhausted: false })
+
+    typeFilter('key:food')
+    await settle()
+
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(
+      url({ direction: 'back', limit: '100', cursor: cur({ 0: 502 }), filter: 'key_contains', q: 'food' }),
+    )
+  })
+
   it('live rows buffered behind an inspected row are shown once the filter drops that row', async () => {
     const tail = mockTail()
     await mountWithRows([keyed(1, 'bar')], { cursor: null, exhausted: true })
@@ -1156,5 +1213,133 @@ describe('Timeline filter box: plain text that also matches a field name', () =>
 
     expect(screen.queryByText('p0·1')).not.toBeInTheDocument()
     expect(screen.getAllByTestId('filter-proposal').map((el) => el.textContent)).toEqual(['value.user.name'])
+  })
+})
+
+describe('Timeline header: messages received in this view', () => {
+  const keyed = (offset: number, key: string) => mk(offset, { key: { encoding: 'utf8', text: key, schema_id: null, error: null } })
+
+  it('shows no count before any message arrives', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'page_end', { cursor: null, exhausted: true })
+
+    expect(screen.queryByTestId('message-count')).not.toBeInTheDocument()
+  })
+
+  it('counts page messages as they arrive and live messages as they enter the list', async () => {
+    const tail = mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', mk(2))
+    await emit(0, 'match', mk(1))
+    await settle()
+    expect(screen.getByTestId('message-count')).toHaveTextContent('2 messages')
+    await emit(0, 'page_end', { cursor: null, exhausted: true })
+
+    await act(async () => {
+      tail.handlers().onMessage(mk(3))
+    })
+
+    expect(screen.getByTestId('message-count')).toHaveTextContent('3 messages')
+  })
+
+  it('keeps counting past the number of messages the list can hold', async () => {
+    const tail = mockTail()
+    render(<Timeline cluster="prod" topic="orders" windowCap={2} />)
+    await emit(0, 'match', mk(2))
+    await emit(0, 'match', mk(1))
+    await emit(0, 'page_end', { cursor: null, exhausted: true })
+
+    await act(async () => {
+      tail.handlers().onMessage(mk(3))
+    })
+
+    expect(screen.getAllByTestId('message-row')).toHaveLength(2)
+    expect(screen.getByTestId('message-count')).toHaveTextContent('3 messages')
+  })
+
+  it('messages arriving while live is paused count on resume, including those the full buffer dropped', async () => {
+    const tail = mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', mk(1))
+    await emit(0, 'page_end', { cursor: null, exhausted: true })
+    fireEvent.click(screen.getByTestId('play-pause-toggle'))
+    await act(async () => {
+      for (let offset = 2; offset <= 502; offset++) tail.handlers().onMessage(mk(offset))
+    })
+    expect(screen.getByTestId('message-count')).toHaveTextContent('1 message')
+
+    fireEvent.click(screen.getByTestId('play-pause-toggle'))
+
+    expect(screen.getByTestId('message-count')).toHaveTextContent('502 messages')
+  })
+
+  it('a filter that narrows the list in place leaves only the surviving messages counted', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', keyed(2, 'foo'))
+    await emit(0, 'match', keyed(1, 'bar'))
+    await emit(0, 'page_end', { cursor: null, exhausted: true })
+
+    typeFilter('key:foo')
+    await settle(600)
+
+    expect(screen.getByTestId('message-count')).toHaveTextContent('1 message')
+    expect(screen.getByTestId('message-count')).not.toHaveTextContent('messages')
+  })
+
+  it('counts a match found below the list after a filter narrowed it in place', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', keyed(3, 'bar'))
+    await emit(0, 'match', keyed(2, 'foo'))
+    await emit(0, 'page_end', { cursor: cur({ 0: 2 }), exhausted: false })
+    typeFilter('key:foo')
+    await settle(600)
+    const scanBelow = FakeEventSource.instances.length - 1
+
+    await emit(scanBelow, 'match', keyed(1, 'foo'))
+    await emit(scanBelow, 'page_end', { cursor: null, exhausted: true })
+
+    expect(screen.getByTestId('message-count')).toHaveTextContent('2 messages')
+  })
+
+  it('a message that slid out of the list and is loaded again is not counted twice', async () => {
+    const tail = mockTail()
+    render(<Timeline cluster="prod" topic="orders" windowCap={2} />)
+    await emit(0, 'match', mk(2))
+    await emit(0, 'match', mk(1))
+    await emit(0, 'page_end', { cursor: cur({ 0: 1 }), exhausted: false })
+    await act(async () => {
+      tail.handlers().onMessage(mk(3))
+    })
+    expect(screen.queryByText('p0·1')).not.toBeInTheDocument()
+
+    scrollToBottom()
+    const older = FakeEventSource.instances.length - 1
+    await emit(older, 'match', mk(1))
+    await emit(older, 'page_end', { cursor: cur({ 0: 1 }), exhausted: false })
+
+    expect(screen.getByText('p0·1')).toBeInTheDocument()
+    expect(screen.getByTestId('message-count')).toHaveTextContent('3 messages')
+  })
+
+  it('a filter change that re-reads the list starts the count again', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', keyed(2, 'foo'))
+    await emit(0, 'match', keyed(1, 'bar'))
+    await emit(0, 'page_end', { cursor: null, exhausted: true })
+    typeFilter('key:foo')
+    await settle(600)
+    const reread = FakeEventSource.instances.length
+
+    typeFilter('key:bar')
+    await settle(600)
+    expect(screen.queryByTestId('message-count')).not.toBeInTheDocument()
+    await emit(reread, 'match', keyed(1, 'bar'))
+    await emit(reread, 'page_end', { cursor: null, exhausted: true })
+
+    expect(screen.getByTestId('message-count')).toHaveTextContent('1 message')
   })
 })

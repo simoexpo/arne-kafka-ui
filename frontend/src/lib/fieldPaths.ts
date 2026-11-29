@@ -54,7 +54,7 @@ export function rememberFieldPaths(
   return [...notSeenNow, ...seenAgain].slice(-cap)
 }
 
-const MAX_ROWS_READ_PER_BATCH = 200
+export const MAX_ROWS_READ_PER_BATCH = 200
 
 export function createFieldPathMemory(cap = MAX_REMEMBERED_FIELD_PATHS) {
   const pathsByRow = new WeakMap<MessageOut, readonly string[]>()
