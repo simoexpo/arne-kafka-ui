@@ -54,7 +54,7 @@ export function StalenessChip({
   const tier = tierOf(asOf, current, refreshing, failed, polledEveryMs)
   return (
     <span
-      className={`rounded-full border px-2 py-0.5 text-xs ${TIER_CLASSES[tier ?? 'fresh']}`}
+      className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-xs ${TIER_CLASSES[tier ?? 'fresh']}`}
       data-staleness={tier ?? undefined}
     >
       {asOf === null ? 'no data yet' : formatAgo(asOf, current)}

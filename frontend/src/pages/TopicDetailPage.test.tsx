@@ -138,6 +138,17 @@ describe('TopicDetailView', () => {
     expect(screen.getByText('READ')).toHaveAttribute('data-mutating', 'false')
   })
 
+  it('keeps the topic name whole in a narrow header: the row wraps and the rights take the leftover width', async () => {
+    vi.mocked(client.getTopicDetail).mockResolvedValue({ ...detail, authorized_operations: ['READ', 'DESCRIBE', 'WRITE'] })
+    await renderWithRouter(<TopicDetailView cluster="prod" topic="orders" />, {
+      initialPath: '/c/prod/topics/orders?tab=partitions',
+    })
+    const title = screen.getByRole('heading', { name: /orders/ })
+    expect(title.parentElement).toHaveClass('flex-wrap')
+    expect(title).toHaveClass('break-all')
+    expect((await screen.findByTestId('access-ops')).parentElement).toHaveClass('flex-1', 'basis-48')
+  })
+
   it('shows nothing about rights when the broker reports none', async () => {
     vi.mocked(client.getTopicDetail).mockResolvedValue(detail)
     await renderWithRouter(<TopicDetailView cluster="prod" topic="orders" />, {

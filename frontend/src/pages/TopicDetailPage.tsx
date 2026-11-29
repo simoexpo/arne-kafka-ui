@@ -49,13 +49,17 @@ function TopicDetail({ cluster, topic }: { cluster: string; topic: string }) {
     // down to MessageList's own scroller — that scroller must be the ONLY
     // one on this tab.
     <div className="flex h-full flex-col gap-4">
-      <div className="flex items-center gap-3">
-        <h1 className="flex items-center gap-1.5 font-mono text-lg font-semibold">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h1 className="flex items-center gap-1.5 break-all font-mono text-lg font-semibold">
           {topic}
           <CopyButton text={topic} label={topic} />
         </h1>
         <StalenessChip asOf={detail.data?.as_of ?? null} refreshing={detail.isFetching} failed={detail.isError} />
-        <AccessOps on="topic" operations={detail.data?.authorized_operations ?? null} />
+        {detail.data?.authorized_operations && (
+          <div className="min-w-0 flex-1 basis-48">
+            <AccessOps on="topic" operations={detail.data.authorized_operations} />
+          </div>
+        )}
         {lastPublished && <PublishedNotice published={lastPublished} onExpire={forgetLastPublished} />}
         {detail.data && connection?.actions.publish && (
           <button

@@ -11,6 +11,10 @@ describe('StalenessChip', () => {
     render(<StalenessChip asOf={null} now={1_000} />)
     expect(screen.getByText('no data yet')).toBeInTheDocument()
   })
+  it('keeps its label on one line however narrow its row gets', () => {
+    render(<StalenessChip asOf={1_000_000} now={1_005_000} />)
+    expect(screen.getByText('just now')).toHaveClass('whitespace-nowrap')
+  })
   it('is "just now" and fresh within a poll cycle', () => {
     render(<StalenessChip asOf={1_000_000} now={1_005_000} />)
     const chip = screen.getByText('just now')
