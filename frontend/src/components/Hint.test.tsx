@@ -15,4 +15,9 @@ describe('Hint', () => {
     expect(screen.getByTestId('cell').textContent).toBe('unassigned')
     expect(screen.getByTestId('hint').className).toContain("before:content-['?']")
   })
+
+  it('leaves the pointer alone: a help cursor over a question mark reads as two question marks', () => {
+    render(<Hint text="replication factor" />)
+    expect(screen.getByTestId('hint').className).not.toContain('cursor-help')
+  })
 })
