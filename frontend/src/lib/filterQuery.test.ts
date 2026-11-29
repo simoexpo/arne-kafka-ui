@@ -20,6 +20,56 @@ const jsonRow = (text: string): MessageOut => {
   return m
 }
 
+type SeededRandom = { below: (limit: number) => number; pick: <T>(from: readonly T[]) => T }
+
+// mulberry32: stays within 32-bit integers, so no draw is lost to rounding.
+function seededRandom(seed: number): SeededRandom {
+  let state = seed
+  const below = (limit: number) => {
+    state = (state + 0x6d2b79f5) | 0
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state)
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed
+    return Math.floor((((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296) * limit)
+  }
+  return { below, pick: (from) => from[below(from.length)] }
+}
+
+const GENERATED_NAMES = ['valueString', 'value_code', 'extension', 'url', 'user name', 'id', 'a.b', 'P&L', 'café', '7'] as const
+const GENERATED_LEAVES = ['online', 'offline', 'valueString', 7, 12.5, true, null] as const
+const FIELD_OPERATORS = [':', '=', '!=', '>'] as const
+const GENERATED_VALUES = ['on', 'online', '7', '5', 'x'] as const
+// Never a field name in the generated messages: in a path they can only
+// reach an array by position, the case the text of a message cannot show.
+const ARRAY_POSITIONS = ['0', '1'] as const
+const SEARCH_PREFIXES = ['', 'value:', 'key:'] as const
+
+function generatedJson(random: SeededRandom, depth: number): unknown {
+  if (depth === 0 || random.below(4) === 0) return random.pick(GENERATED_LEAVES)
+  if (random.below(3) === 0) return Array.from({ length: 1 + random.below(2) }, () => generatedJson(random, depth - 1))
+  return Object.fromEntries(
+    Array.from({ length: 1 + random.below(3) }, () => [random.pick(GENERATED_NAMES), generatedJson(random, depth - 1)]),
+  )
+}
+
+type FieldOperator = (typeof FIELD_OPERATORS)[number]
+
+function generatedFieldFilter(random: SeededRandom) {
+  const names = Array.from({ length: 1 + random.below(3) }, () => random.pick([...GENERATED_NAMES, ...ARRAY_POSITIONS]))
+  const anyElementAfter = names.map(() => random.below(3) === 0)
+  const path = names.map((name, at) => (name.includes('.') ? `"${name}"` : name) + (anyElementAfter[at] ? '[]' : '')).join('.')
+  const operator: FieldOperator = random.pick(FIELD_OPERATORS)
+  const value = random.pick(GENERATED_VALUES)
+  return { text: `value.${path}${operator}${value}`, path, names, anyElementAfter, operator, value }
+}
+
+function generatedTextSearch(random: SeededRandom) {
+  const name = random.pick([...GENERATED_NAMES, ...ARRAY_POSITIONS])
+  const from = random.below(name.length)
+  const part = name.slice(from, from + 1 + random.below(name.length - from))
+  const prefix = random.pick(SEARCH_PREFIXES)
+  return { text: prefix + part.toUpperCase(), prefix }
+}
+
 describe('parseFilterQuery', () => {
   it('empty means no filter', () => {
     const f = parseFilterQuery('')
@@ -253,6 +303,130 @@ describe('refinesFilter', () => {
   it('another kind or another field does not refine', () => {
     expect(refinesFilter(api('ta'), api('key:tag'))).toBe(false)
     expect(refinesFilter(api('value.user.name:be'), api('value.user.id:bet'))).toBe(false)
+  })
+
+  it('a field filter refines a text search for part of a field name in its path', () => {
+    expect(refinesFilter(api('valueS'), api('value.extension[].extension[].valueString:online'))).toBe(true)
+    expect(refinesFilter(api('value:exten'), api('value.extension[].url=x'))).toBe(true)
+    expect(refinesFilter(api('NAME'), api('value.user.name!=bob'))).toBe(true)
+    expect(refinesFilter(api('ag'), api('value.user.age>3'))).toBe(true)
+  })
+
+  it('every message such a field filter matches is matched by the text search', () => {
+    const withTheField = jsonRow('{"extension":[{"extension":[{"valueString":"online"}]}]}')
+
+    expect(parseFilterQuery('value.extension[].extension[].valueString:online').predicate(withTheField)).toBe(true)
+    expect(parseFilterQuery('valueS').predicate(withTheField)).toBe(true)
+  })
+
+  describe('on generated messages, searches and field filters', () => {
+    // A plain search matches the key too: a key holding a searched fragment
+    // would make that search match every message, whatever its value holds.
+    const KEY_NO_SEARCH_IS_PART_OF = '#'
+    const FIELD_KIND_OF = { ':': 'json_contains', '=': 'json_eq', '!=': 'json_neq', '>': 'json_cmp' } as const
+    const SEARCH_KIND_OF = { '': 'contains', 'value:': 'value_contains', 'key:': 'key_contains' } as const
+    const build = () => {
+      const random = seededRandom(20261125)
+      const messages = Array.from({ length: 300 }, () => ({
+        ...jsonRow(JSON.stringify(generatedJson(random, 3))),
+        key: { encoding: 'utf8' as const, text: KEY_NO_SEARCH_IS_PART_OF, schema_id: null, error: null },
+      }))
+      const rounds = Array.from({ length: 20000 }, () => {
+        const search = generatedTextSearch(random)
+        const field = generatedFieldFilter(random)
+        const searchParsed = parseFilterQuery(search.text)
+        const fieldParsed = parseFilterQuery(field.text)
+        if (searchParsed.api === null || fieldParsed.api === null) throw new Error(`not a filter: ${search.text} / ${field.text}`)
+        const parsedAsTheKindsDrawn =
+          searchParsed.api.filter === SEARCH_KIND_OF[search.prefix] && fieldParsed.api.filter === FIELD_KIND_OF[field.operator]
+        if (!parsedAsTheKindsDrawn) throw new Error(`not parsed as the kind drawn: ${search.text} / ${field.text}`)
+        return { search, field, searchParsed, fieldParsed, fieldFilter: fieldParsed.api, refines: refinesFilter(searchParsed.api, fieldParsed.api) }
+      })
+      return { messages, rounds, refinements: rounds.filter((round) => round.refines) }
+    }
+    let built: ReturnType<typeof build> | null = null
+    const generated = () => (built ??= build())
+    type Round = ReturnType<typeof build>['rounds'][number]
+    const matchedBy = (round: Round) => generated().messages.filter((message) => round.fieldParsed.predicate(message))
+
+    it('every generated field filter is parsed with the path, the value and the comparison it was drawn with', () => {
+      for (const { field, fieldFilter } of generated().rounds) {
+        expect(fieldFilter, field.text).toMatchObject({ path: field.path, q: field.value })
+        if (field.operator === '>') expect(fieldFilter.op, field.text).toBe('gt')
+        else expect(fieldFilter, field.text).not.toHaveProperty('op')
+      }
+    })
+
+    it('every drawn path reaches the leaf of a message built from its names, with an array wherever any element was drawn', () => {
+      const LEAF = 'the-leaf'
+      const builtFrom = (field: Round['field']) =>
+        field.names.reduceRight<unknown>((inner, name, at) => ({ [name]: field.anyElementAfter[at] ? [inner] : inner }), LEAF)
+
+      for (const { field } of generated().rounds) {
+        const reachesTheLeaf = parseFilterQuery(`value.${field.path}:${LEAF}`).predicate(jsonRow(JSON.stringify(builtFrom(field))))
+
+        expect(reachesTheLeaf, field.path).toBe(true)
+      }
+    })
+
+    it('whenever a field filter refines a text search, no message matches the filter and not the search', () => {
+      for (const round of generated().refinements) {
+        for (const message of matchedBy(round)) {
+          expect(round.searchParsed.predicate(message), `${round.search.text} / ${round.field.text} / ${message.value?.text}`).toBe(true)
+        }
+      }
+    })
+
+    it('the refinements checked cover every operator with every value, each with a message that matches somewhere', () => {
+      for (const operator of FIELD_OPERATORS) {
+        const withTheOperator = generated().refinements.filter((round) => round.field.operator === operator)
+        for (const value of GENERATED_VALUES) {
+          expect(withTheOperator.some((round) => round.field.value === value), `${operator}${value}`).toBe(true)
+        }
+        expect(withTheOperator.some((round) => matchedBy(round).length > 0), operator).toBe(true)
+      }
+    })
+
+    it('the refinements checked cover every field name, both array positions and the any-element marker in their paths', () => {
+      for (const name of [...GENERATED_NAMES, ...ARRAY_POSITIONS]) {
+        expect(generated().refinements.some((round) => round.field.names.includes(name)), name).toBe(true)
+      }
+      expect(generated().refinements.some((round) => round.field.anyElementAfter.some(Boolean))).toBe(true)
+    })
+
+    it('the refinements checked cover plain and value searches, and never a key search, though many were drawn', () => {
+      const refinedWith = (prefix: string) => generated().refinements.filter((round) => round.search.prefix === prefix).length
+
+      expect(refinedWith('')).toBeGreaterThan(0)
+      expect(refinedWith('value:')).toBeGreaterThan(0)
+      expect(refinedWith('key:')).toBe(0)
+      expect(generated().rounds.filter((round) => round.search.prefix === 'key:').length).toBeGreaterThan(1000)
+    })
+  })
+
+  it('a field filter does not refine a text search found in no single field name of its path', () => {
+    expect(refinesFilter(api('online'), api('value.extension[].valueString:online'))).toBe(false)
+    expect(refinesFilter(api('user.name'), api('value.user.name:bob'))).toBe(false)
+    expect(refinesFilter(api('key:name'), api('value.user.name:bob'))).toBe(false)
+  })
+
+  it('a field filter does not refine a text search found only in an array position of its path', () => {
+    expect(refinesFilter(api('12'), api('value.items.12.id:x'))).toBe(false)
+  })
+
+  it('a field filter does not refine a text search for characters the raw message may write another way', () => {
+    expect(refinesFilter(api('café'), api('value.café:x'))).toBe(false)
+    expect(refinesFilter(api('a/b'), api('value."a/b":x'))).toBe(false)
+    expect(refinesFilter(api('p&l'), api('value.P&L.total:5'))).toBe(false)
+    expect(refinesFilter(api("o'k"), api("value.o'k:x"))).toBe(false)
+    expect(refinesFilter(api('a\\b'), api('value.a\\b:x'))).toBe(false)
+  })
+
+  it('a message whose serializer escaped such a character has the field and not the text', () => {
+    const escapedByItsSerializer = jsonRow('{"P\\u0026L":{"total":5}}')
+
+    expect(parseFilterQuery('value.P&L.total:5').predicate(escapedByItsSerializer)).toBe(true)
+    expect(parseFilterQuery('p&l').predicate(escapedByItsSerializer)).toBe(false)
   })
 
   it('equality and comparison filters never refine by longer text', () => {

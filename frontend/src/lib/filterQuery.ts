@@ -321,8 +321,33 @@ export function isIncompleteFieldExpression(text: string): boolean {
 
 const CONTAINS_KINDS: readonly TimelineFilterKind[] = ['contains', 'key_contains', 'value_contains', 'json_contains']
 
+const TEXT_SEARCHES_OF_THE_VALUE: readonly TimelineFilterKind[] = ['contains', 'value_contains']
+const FIELD_FILTERS: readonly TimelineFilterKind[] = ['json_contains', 'json_eq', 'json_neq', 'json_cmp']
+
+// A field name the raw message writes as it reads: letters, digits,
+// underscore, dash, dot and space, which no serializer in common use
+// escapes (Gson, for one, escapes & = < > and the single quote, in field
+// names too). A number may be a position in an array, which the text never
+// holds. Accepted limit: JSON allows any character to be written as a
+// unicode escape, and a producer that did so for these would be missed.
+function isWrittenAsRead(segment: Segment): segment is string {
+  return segment !== ANY_ELEMENT && /^[A-Za-z0-9_. -]+$/.test(segment) && !/^\d+$/.test(segment)
+}
+
+// A field filter only matches a message that has every field of its path,
+// so the text of that message holds each of those field names.
+function fieldFilterRefinesTextSearch(textSearch: FilterQueryApi, fieldFilter: FilterQueryApi): boolean {
+  const searched = textSearch.q.toLowerCase()
+  return splitPath(fieldFilter.path ?? '')
+    .filter(isWrittenAsRead)
+    .some((fieldName) => fieldName.toLowerCase().includes(searched))
+}
+
 // Every message `next` matches is also matched by `previous`.
 export function refinesFilter(previous: FilterQueryApi, next: FilterQueryApi): boolean {
+  if (TEXT_SEARCHES_OF_THE_VALUE.includes(previous.filter) && FIELD_FILTERS.includes(next.filter)) {
+    return fieldFilterRefinesTextSearch(previous, next)
+  }
   const sameContainsOnSameField =
     CONTAINS_KINDS.includes(next.filter) && next.filter === previous.filter && next.path === previous.path
   return sameContainsOnSameField && next.q.toLowerCase().includes(previous.q.toLowerCase())

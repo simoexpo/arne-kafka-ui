@@ -992,6 +992,26 @@ describe('Timeline filter box: a window loaded unfiltered is narrowed in place',
     expect(FakeEventSource.instances).toHaveLength(before)
   })
 
+  it('a field filter typed after a text search for part of its field name narrows again without asking', async () => {
+    mockTail()
+    const json = (offset: number, text: string) => mk(offset, { value: { encoding: 'json', text, schema_id: null, error: null } })
+    await mountWithRows(
+      [json(3, '{"valueString":"online"}'), json(2, '{"valueString":"offline"}'), json(1, '{"other":"online"}')],
+      { cursor: null, exhausted: true },
+    )
+    typeFilter('valueS')
+    await settle()
+    expect(screen.getAllByTestId('message-row')).toHaveLength(2)
+    const before = FakeEventSource.instances.length
+
+    typeFilter('value.valueString:online')
+    await settle()
+
+    expect(screen.getByText('p0·3')).toBeInTheDocument()
+    expect(screen.getAllByTestId('message-row')).toHaveLength(1)
+    expect(FakeEventSource.instances).toHaveLength(before)
+  })
+
   it('a second filter cannot trust the narrowed window and re-reads from latest', async () => {
     mockTail()
     await mountWithRows([keyed(2, 'foo'), keyed(1, 'bar')], { cursor: null, exhausted: true })
