@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isIncompleteFieldExpression, parseFilterQuery } from './filterQuery'
+import { isIncompleteFieldExpression, parseFilterQuery, refinesFilter } from './filterQuery'
 import type { MessageOut } from '../api/types'
 
 const mk = (partition: number, offset: number, ts: number, text = `v${offset}`): MessageOut => ({
@@ -208,5 +208,35 @@ describe('parseFilterQuery', () => {
     expect(f.predicate(m)).toBe(false)
     const eq = parseFilterQuery('value=AAECAw==')
     expect(eq.predicate(m)).toBe(false)
+  })
+})
+
+describe('refinesFilter', () => {
+  const api = (text: string) => parseFilterQuery(text).api!
+
+  it('longer contains text refines the shorter one it includes, whatever the case', () => {
+    expect(refinesFilter(api('ta'), api('tag'))).toBe(true)
+    expect(refinesFilter(api('ta'), api('TAG'))).toBe(true)
+    expect(refinesFilter(api('ag'), api('tag'))).toBe(true)
+    expect(refinesFilter(api('key:fo'), api('key:foo'))).toBe(true)
+    expect(refinesFilter(api('value:fo'), api('value:foo'))).toBe(true)
+    expect(refinesFilter(api('value.user.name:be'), api('value.user.name:bet'))).toBe(true)
+  })
+
+  it('shorter or unrelated text does not refine', () => {
+    expect(refinesFilter(api('tag'), api('ta'))).toBe(false)
+    expect(refinesFilter(api('tag'), api('tab'))).toBe(false)
+  })
+
+  it('another kind or another field does not refine', () => {
+    expect(refinesFilter(api('ta'), api('key:tag'))).toBe(false)
+    expect(refinesFilter(api('value.user.name:be'), api('value.user.id:bet'))).toBe(false)
+  })
+
+  it('equality and comparison filters never refine by longer text', () => {
+    expect(refinesFilter(api('key=fo'), api('key=foo'))).toBe(false)
+    expect(refinesFilter(api('value.n>1'), api('value.n>10'))).toBe(false)
+    expect(refinesFilter(api('key!=fo'), api('key!=foo'))).toBe(false)
+    expect(refinesFilter(api('value.a!=x'), api('value.a!=xy'))).toBe(false)
   })
 })

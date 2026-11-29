@@ -197,6 +197,8 @@ interface SlidingWindowStore {
    * through).
    */
   isAttached(): boolean
+  /** Both edge maps and the attachment stay as they were, so paging never re-reads the range already covered. */
+  retain(keep: (row: MessageOut) => boolean): void
   clear(): void
   /** Test/introspection surface only — no production caller (Timeline.tsx reads `rows().length`). */
   totalCount(): number
@@ -775,6 +777,20 @@ export function createSlidingWindowStore(cap = 2000): SlidingWindowStore {
     },
     isAttached() {
       return attached
+    },
+    retain(keep) {
+      for (const [partition, held] of partitions) {
+        const kept = held.filter(keep)
+        if (kept.length === held.length) continue
+        // The top-trim backfill reads a partition's top position off the rows it still holds:
+        // one about to lose rows needs that position planted while they are still here.
+        if (!topMap.has(partition)) topMap.set(partition, held[held.length - 1].offset + 1)
+        const keptOffsets = new Set(kept.map((row) => row.offset))
+        for (const row of held) if (!keptOffsets.has(row.offset)) seen.delete(partitionKey(partition, row.offset))
+        if (kept.length === 0) partitions.delete(partition)
+        else partitions.set(partition, kept)
+        cachedRows = null
+      }
     },
     clear() {
       partitions.clear()

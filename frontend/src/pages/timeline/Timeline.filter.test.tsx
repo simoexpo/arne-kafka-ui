@@ -744,10 +744,8 @@ describe('Timeline filter box', () => {
     fireEvent.click(screen.getByTestId('message-row')) // expand -> inspecting
     expect(screen.getByText('no headers')).toBeInTheDocument()
 
-    typeFilter('v') // matches every mk() message (value text is `v<offset>`)
+    typeFilter('v11') // drops the inspected row (its value text is `v1`)
     await settle()
-    const idx = FakeEventSource.instances.length - 1
-    await emit(idx, 'page_end', { cursor: null, exhausted: true })
 
     // Live genuinely resumes: a tail message merges directly instead of
     // buffering forever behind an inspection nothing can ever close again.
@@ -779,7 +777,7 @@ describe('Timeline filter box', () => {
   it('holds the filter while composing — open dropdown or operatorless field path never applies', async () => {
     render(<Timeline cluster="prod" topic="orders" />)
     await emit(0, 'match', mk(1, { value: { encoding: 'json', text: '{"status":"open"}', schema_id: null, error: null } }))
-    await emit(0, 'page_end', { cursor: null, exhausted: true })
+    await emit(0, 'page_end', { cursor: cur({ 0: 1 }), exhausted: false })
     const before = FakeEventSource.instances.length
 
     const input = screen.getByLabelText('filter messages')
@@ -813,5 +811,276 @@ describe('Timeline filter box', () => {
     await settle(600)
     expect(FakeEventSource.instances.length).toBe(before + 1)
     expect(FakeEventSource.instances.at(-1)!.url).toContain('filter=contains&q=val')
+  })
+})
+
+describe('Timeline filter box: a window loaded unfiltered is narrowed in place', () => {
+  const keyed = (offset: number, key: string) => mk(offset, { key: { encoding: 'utf8', text: key, schema_id: null, error: null } })
+
+  async function mountWithRows(rows: MessageOut[], pageEnd: { cursor: string | null; exhausted: boolean }) {
+    render(<Timeline cluster="prod" topic="orders" />)
+    for (const row of rows) await emit(0, 'match', row)
+    await emit(0, 'page_end', pageEnd)
+  }
+
+  it('keeps the loaded matches, drops the rest at once, and scans on only below the window', async () => {
+    mockTail()
+    await mountWithRows([keyed(3, 'bar'), keyed(2, 'foo'), keyed(1, 'bar')], { cursor: cur({ 0: 1 }), exhausted: false })
+    const before = FakeEventSource.instances.length
+
+    typeFilter('key:foo')
+    await settle()
+
+    expect(screen.getByText('p0·2')).toBeInTheDocument()
+    expect(screen.queryByText('p0·3')).not.toBeInTheDocument()
+    expect(screen.queryByText('p0·1')).not.toBeInTheDocument()
+    expect(FakeEventSource.instances).toHaveLength(before + 1)
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(
+      url({ direction: 'back', limit: '100', cursor: cur({ 0: 1 }), filter: 'key_contains', q: 'foo' }),
+    )
+  })
+
+  it('asks for nothing when the window already reaches the beginning of the topic', async () => {
+    mockTail()
+    await mountWithRows([keyed(2, 'foo'), keyed(1, 'bar')], { cursor: null, exhausted: true })
+    const before = FakeEventSource.instances.length
+
+    typeFilter('key:foo')
+    await settle()
+
+    expect(screen.getByText('p0·2')).toBeInTheDocument()
+    expect(screen.queryByText('p0·1')).not.toBeInTheDocument()
+    expect(FakeEventSource.instances).toHaveLength(before)
+  })
+
+  it('asks for nothing while a full page of loaded rows still matches', async () => {
+    mockTail()
+    const fullPage = Array.from({ length: 100 }, (_, i) => mk(200 - i))
+    await mountWithRows(fullPage, { cursor: cur({ 0: 101 }), exhausted: false })
+    const before = FakeEventSource.instances.length
+
+    typeFilter('"v"')
+    await settle()
+
+    expect(totalRowsHeight()).toBe(100 * 40)
+    expect(FakeEventSource.instances).toHaveLength(before)
+  })
+
+  it('a filter that only refines the active one narrows again without asking', async () => {
+    mockTail()
+    await mountWithRows([keyed(3, 'tab'), keyed(2, 'tag'), keyed(1, 'zzz')], { cursor: null, exhausted: true })
+    typeFilter('ta')
+    await settle()
+    const before = FakeEventSource.instances.length
+
+    typeFilter('tag')
+    await settle()
+
+    expect(screen.getByText('p0·2')).toBeInTheDocument()
+    expect(screen.queryByText('p0·3')).not.toBeInTheDocument()
+    expect(FakeEventSource.instances).toHaveLength(before)
+  })
+
+  it('a second filter cannot trust the narrowed window and re-reads from latest', async () => {
+    mockTail()
+    await mountWithRows([keyed(2, 'foo'), keyed(1, 'bar')], { cursor: null, exhausted: true })
+    typeFilter('key:foo')
+    await settle()
+
+    typeFilter('key:bar')
+    await settle()
+
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(
+      '/api/clusters/prod/topics/orders/timeline?direction=back&limit=100&anchor=latest&filter=key_contains&q=bar',
+    )
+    expect(screen.queryByText('p0·2')).not.toBeInTheDocument()
+  })
+
+  it('a window detached from the tail by a jump is read again, never narrowed', async () => {
+    mockTail()
+    await mountAndSettleInitial()
+    fireEvent.click(screen.getByTestId('jump-beginning'))
+    const beginIdx = FakeEventSource.instances.length - 1
+    await emit(beginIdx, 'match', keyed(0, 'foo'))
+    await emit(beginIdx, 'match', keyed(1, 'bar'))
+    await emit(beginIdx, 'page_end', { cursor: cur({ 0: 2 }), exhausted: false })
+
+    typeFilter('key:foo')
+    await settle()
+
+    expect(screen.queryByText('p0·0')).not.toBeInTheDocument()
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(
+      '/api/clusters/prod/topics/orders/timeline?direction=forward&limit=100&anchor=beginning&filter=key_contains&q=foo',
+    )
+  })
+
+  it('live rows buffered behind an inspected row are shown once the filter drops that row', async () => {
+    const tail = mockTail()
+    await mountWithRows([keyed(1, 'bar')], { cursor: null, exhausted: true })
+    fireEvent.click(screen.getByTestId('message-row'))
+    await act(async () => {
+      tail.handlers().onMessage(keyed(5, 'bar'))
+      tail.handlers().onMessage(keyed(6, 'foo'))
+    })
+    expect(screen.queryByText('p0·6')).not.toBeInTheDocument()
+
+    typeFilter('key:foo')
+    await settle()
+
+    expect(screen.getByText('p0·6')).toBeInTheDocument()
+    expect(screen.queryByText('p0·5')).not.toBeInTheDocument()
+  })
+
+  it('an unfiltered page still in flight is cancelled and its rows are not shown', async () => {
+    mockTail()
+    const restoreScroll = stubScrollHeight(1000)
+    const restoreClient = stubClientHeight(200)
+    await mountWithRows([keyed(2, 'foo')], { cursor: cur({ 0: 2 }), exhausted: false })
+    scrollToBottom()
+    const olderIdx = FakeEventSource.instances.length - 1
+    await emit(olderIdx, 'match', keyed(1, 'foo'))
+    await settle(MATCH_FLUSH_MS)
+
+    typeFilter('key:foo')
+    await settle()
+
+    expect(FakeEventSource.instances[olderIdx].closed).toBe(true)
+    expect(screen.queryByText('p0·1')).not.toBeInTheDocument()
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(
+      url({ direction: 'back', limit: '100', cursor: cur({ 0: 2 }), filter: 'key_contains', q: 'foo' }),
+    )
+    restoreScroll()
+    restoreClient()
+  })
+
+  it('live rows buffered before the filter are filtered too', async () => {
+    const tail = mockTail()
+    await mountWithRows([keyed(1, 'foo')], { cursor: null, exhausted: true })
+    fireEvent.click(screen.getByTestId('play-pause-toggle'))
+    await act(async () => {
+      tail.handlers().onMessage(keyed(5, 'bar'))
+      tail.handlers().onMessage(keyed(6, 'foo'))
+    })
+
+    typeFilter('key:foo')
+    await settle()
+    fireEvent.click(screen.getByTestId('play-pause-toggle'))
+
+    expect(screen.getByText('p0·6')).toBeInTheDocument()
+    expect(screen.queryByText('p0·5')).not.toBeInTheDocument()
+  })
+
+  it('closes the inspection of a row the filter drops, so live rows flow again', async () => {
+    const tail = mockTail()
+    await mountWithRows([keyed(1, 'bar')], { cursor: null, exhausted: true })
+    fireEvent.click(screen.getByTestId('message-row'))
+
+    typeFilter('key:foo')
+    await settle()
+    await act(async () => {
+      tail.handlers().onMessage(keyed(11, 'foo'))
+    })
+
+    expect(screen.getByText('p0·11')).toBeInTheDocument()
+  })
+
+  it('keeps the inspection of a row that survives the filter, and live rows keep waiting behind it', async () => {
+    const tail = mockTail()
+    await mountWithRows([keyed(1, 'foo')], { cursor: null, exhausted: true })
+    fireEvent.click(screen.getByTestId('message-row'))
+
+    typeFilter('key:foo')
+    await settle()
+    await act(async () => {
+      tail.handlers().onMessage(keyed(11, 'foo'))
+    })
+
+    expect(screen.getByText('no headers')).toBeInTheDocument()
+    expect(screen.queryByText('p0·11')).not.toBeInTheDocument()
+  })
+
+  it('a refining filter typed while the previous scan still runs cancels it and scans on with the new text', async () => {
+    mockTail()
+    await mountWithRows([keyed(3, 'tab'), keyed(2, 'tag')], { cursor: cur({ 0: 2 }), exhausted: false })
+    typeFilter('ta')
+    await settle()
+    const previousScanIdx = FakeEventSource.instances.length - 1
+    const before = FakeEventSource.instances.length
+
+    typeFilter('tag')
+    await settle()
+
+    expect(FakeEventSource.instances[previousScanIdx].closed).toBe(true)
+    expect(FakeEventSource.instances).toHaveLength(before + 1)
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(
+      url({ direction: 'back', limit: '100', cursor: cur({ 0: 2 }), filter: 'contains', q: 'tag' }),
+    )
+  })
+})
+
+describe('Timeline filter box: plain text that also matches a field name', () => {
+  it('runs as a plain search while the field stays on offer', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', mk(1, { value: { encoding: 'json', text: '{"status":"open"}', schema_id: null, error: null } }))
+    await emit(0, 'page_end', { cursor: cur({ 0: 1 }), exhausted: false })
+    const input = screen.getByLabelText('filter messages')
+    fireEvent.focus(input)
+
+    typeFilter('stat')
+    await settle()
+
+    expect(FakeEventSource.instances.at(-1)!.url).toBe(
+      url({ direction: 'back', limit: '100', cursor: cur({ 0: 1 }), filter: 'contains', q: 'stat' }),
+    )
+    expect(screen.getAllByTestId('filter-proposal').map((el) => el.textContent)).toEqual(['value.status'])
+  })
+
+  it('Enter leaves the plain text alone while no offered field is picked', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', mk(1, { value: { encoding: 'json', text: '{"status":"open"}', schema_id: null, error: null } }))
+    await emit(0, 'page_end', { cursor: null, exhausted: true })
+    const input = screen.getByLabelText('filter messages')
+    fireEvent.focus(input)
+    typeFilter('stat')
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect((input as HTMLInputElement).value).toBe('stat')
+  })
+
+  it('offers the fields of every window loaded so far, not only the current one', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', mk(1, { value: { encoding: 'json', text: '{"status":"open"}', schema_id: null, error: null } }))
+    await emit(0, 'page_end', { cursor: cur({ 0: 1 }), exhausted: false })
+    const input = screen.getByLabelText('filter messages')
+    fireEvent.focus(input)
+    typeFilter('val')
+    fireEvent.click(screen.getByTestId('jump-beginning'))
+    const beginIdx = FakeEventSource.instances.length - 1
+    await emit(beginIdx, 'match', mk(0, { value: { encoding: 'json', text: '{"amount":1}', schema_id: null, error: null } }))
+    await emit(beginIdx, 'page_end', { cursor: cur({ 0: 1 }), exhausted: false })
+
+    typeFilter('value')
+
+    expect(screen.getAllByTestId('filter-proposal').map((el) => el.textContent)).toEqual([
+      'value:', 'value=', 'value.amount', 'value.status',
+    ])
+  })
+
+  it('keeps offering a field after the plain search for its path emptied the window', async () => {
+    mockTail()
+    render(<Timeline cluster="prod" topic="orders" />)
+    await emit(0, 'match', mk(1, { value: { encoding: 'json', text: '{"user":{"name":"x"}}', schema_id: null, error: null } }))
+    await emit(0, 'page_end', { cursor: null, exhausted: true })
+    fireEvent.focus(screen.getByLabelText('filter messages'))
+
+    typeFilter('user.n')
+    await settle()
+
+    expect(screen.queryByText('p0·1')).not.toBeInTheDocument()
+    expect(screen.getAllByTestId('filter-proposal').map((el) => el.textContent)).toEqual(['value.user.name'])
   })
 })

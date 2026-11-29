@@ -1,5 +1,6 @@
 import { FilterInput } from '../../components/FilterInput'
 import { FilterHelp } from '../../components/FilterHelp'
+import { proposalsAreOptional } from '../../lib/filterProposals'
 
 export function FilterBar({
   value,
@@ -29,7 +30,7 @@ export function FilterBar({
   return (
     <div className="flex flex-wrap items-center gap-3">
       <div className="min-w-0 flex-1">
-        <FilterInput value={value} onChange={onChange} placeholder="filter messages…" ariaLabel="filter messages" className="w-full" fullWidth proposals={proposals} onOpenChange={onProposalsOpenChange} />
+        <FilterInput value={value} onChange={onChange} placeholder="filter messages…" ariaLabel="filter messages" className="w-full" fullWidth proposals={proposals} optionalProposals={proposalsAreOptional} onOpenChange={onProposalsOpenChange} />
       </div>
       <FilterHelp />
       {loading && !progress && (

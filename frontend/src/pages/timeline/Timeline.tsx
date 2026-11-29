@@ -5,9 +5,9 @@ import { MessageList } from '../../components/messages/MessageList'
 import type { MessageListHandle } from '../../components/messages/MessageList'
 import { Panel } from '../../components/Panel'
 import { describeError } from '../../api/errors'
-import { extractFieldPaths } from '../../lib/fieldPaths'
-import { isIncompleteFieldExpression, parseFilterQuery, type FilterQueryApi } from '../../lib/filterQuery'
-import { proposalsFor } from '../../lib/filterProposals'
+import { extractFieldPaths, rememberFieldPaths } from '../../lib/fieldPaths'
+import { isIncompleteFieldExpression, parseFilterQuery, refinesFilter, type FilterQueryApi } from '../../lib/filterQuery'
+import { proposalsAreOptional, proposalsFor } from '../../lib/filterProposals'
 import { formatWindowRange } from '../../lib/format'
 import { decodeCursor } from '../../lib/timelineCursor'
 import { createSlidingWindowStore, type InsertOutcome } from '../../lib/timelineStore'
@@ -90,6 +90,8 @@ export function Timeline({
   // directly via runPage's synchronous `onPageEnd` callback (see its
   // comment).
   const { loadPage, state, reset, cancel } = useTimelinePage(cluster, topic)
+  const exhaustedRef = useRef(state.exhausted)
+  exhaustedRef.current = state.exhausted
 
   // The live-tail predicate: starts as match-all, replaced immediately (no
   // debounce) whenever the debounced filter box settles — see applyFilter.
@@ -219,9 +221,8 @@ export function Timeline({
   // other state/bump — and MessageList needs it on every render, not just
   // via an imperative escape hatch. Cleared (set back to null) by every
   // jump (including non-offset ones — see handleJump) and by a settled
-  // filter change (see applyFilter), both of which already clear the store
-  // itself: the highlight only ever makes sense for the window it was set
-  // in, never carried forward into a different one.
+  // filter change (see applyFilter), whether it re-reads the window or
+  // narrows it in place.
   const [jumpTarget, setJumpTarget] = useState<{ partition: number; offset: number } | null>(null)
 
   // UTC/local display toggle (owner ruling 2026-08-15): purely re-renders
@@ -338,6 +339,18 @@ export function Timeline({
   // make neither declarable before the other. A self-call is safe here — by
   // the time this body actually RUNS (never at the `useCallback` line
   // itself), `noteOutcome` is already fully bound in this render's closure.
+  const closeInspectionsOfMissingRows = useCallback(() => {
+    const inspected = expandedKeysRef.current
+    if (inspected.size === 0) return false
+    const loadedKeys = new Set(storeRef.current.rows().map((r) => rowKey(r.partition, r.offset)))
+    for (const key of inspected) {
+      if (!loadedKeys.has(key)) inspected.delete(key)
+    }
+    inspectingRef.current = inspected.size > 0
+    const lastInspectionClosedAtTop = inspected.size === 0 && pinnedTopRef.current
+    return lastInspectionClosedAtTop
+  }, [])
+
   const noteOutcome = useCallback(
     (outcome: InsertOutcome) => {
       if (outcome.trimmedTop > 0) {
@@ -346,26 +359,20 @@ export function Timeline({
       }
       if (outcome.trimmedBottom > 0) bottomTrimmedSinceRef.current = true
 
-      if ((outcome.trimmedTop > 0 || outcome.trimmedBottom > 0) && expandedKeysRef.current.size > 0) {
-        const liveKeys = new Set(storeRef.current.rows().map((r) => rowKey(r.partition, r.offset)))
-        for (const key of expandedKeysRef.current) {
-          if (!liveKeys.has(key)) expandedKeysRef.current.delete(key)
+      const trimmed = outcome.trimmedTop > 0 || outcome.trimmedBottom > 0
+      if (trimmed && closeInspectionsOfMissingRows()) {
+        const decision = nextPause(
+          { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: false },
+          'lastInspectionClosed',
+        )
+        if (decision.flush) {
+          const drained = liveBufferRef.current.drain()
+          if (drained.length > 0) noteOutcome(storeRef.current.insertLive(drained))
         }
-        inspectingRef.current = expandedKeysRef.current.size > 0
-        if (expandedKeysRef.current.size === 0 && pinnedTopRef.current) {
-          const decision = nextPause(
-            { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: false },
-            'lastInspectionClosed',
-          )
-          if (decision.flush) {
-            const drained = liveBufferRef.current.drain()
-            if (drained.length > 0) noteOutcome(storeRef.current.insertLive(drained))
-          }
-          pauseReasonRef.current = decision.pause
-        }
+        pauseReasonRef.current = decision.pause
       }
     },
-    [setAttached],
+    [setAttached, closeInspectionsOfMissingRows],
   )
 
   const flushBuffer = useCallback(() => {
@@ -374,6 +381,15 @@ export function Timeline({
       noteOutcome(storeRef.current.insertLive(drained))
     }
   }, [noteOutcome])
+
+  const resumeLiveAfterLastInspection = useCallback(() => {
+    const decision = nextPause(
+      { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: false },
+      'lastInspectionClosed',
+    )
+    if (decision.flush) flushBuffer()
+    pauseReasonRef.current = decision.pause
+  }, [flushBuffer])
 
   // Fix: expansion state survives virtualization, owned by identity —
   // MessageList reports every row's own click through this one callback,
@@ -397,15 +413,10 @@ export function Timeline({
         bump()
         return
       }
-      const decision = nextPause(
-        { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: false },
-        'lastInspectionClosed',
-      )
-      if (decision.flush) flushBuffer()
-      pauseReasonRef.current = decision.pause
+      resumeLiveAfterLastInspection()
       bump()
     },
-    [flushBuffer],
+    [resumeLiveAfterLastInspection],
   )
 
   // Resends the currently active filter's server-side params (a no-op when
@@ -656,7 +667,7 @@ export function Timeline({
   // Drops the loaded window wholesale: store, pending scroll anchor, jump
   // highlight, live buffer, stale-exhausted flags, both pagination
   // directions (reset() also kills any in-flight page), and UI attachment.
-  // Both call sites — a settled filter change (applyFilter) and any jump
+  // Both call sites, a filter change that re-reads (rereadWindow) and any jump
   // (handleJump) — discard the whole viewport, so they must stay in
   // lockstep. `nextJumpTarget` is the new window's jump highlight (only an
   // offset jump sets one; every other caller passes null).
@@ -683,33 +694,72 @@ export function Timeline({
     [reset, setAttached],
   )
 
-  // A settled filter change (see the debounce effect below): switches the
-  // live-tail predicate immediately, drops the current viewport (same as a
-  // jump, since the loaded window no longer reflects the new filter), and
-  // reloads the first page from the current anchor context with the parsed
-  // filter attached.
+  const rereadWindow = useCallback(() => {
+    resetWindow(null)
+    const base = baseAnchorParams()
+    // A re-read from anything other than 'beginning' collapses to the
+    // 'default' context: refiltering after an offset/timestamp jump reads
+    // from latest, not from the old jump target.
+    if (anchorContextRef.current !== 'beginning') anchorContextRef.current = 'default'
+    const attach = anchorContextRef.current !== 'beginning'
+    runPage(base.direction, withFilter(base), { resetIteration: true, attach })
+  }, [resetWindow, runPage, baseAnchorParams, withFilter])
+
+  const scanBelowLoadedWindow = useCallback(() => {
+    const beginningReached = exhaustedRef.current.back && !bottomTrimmedSinceRef.current
+    const cursor = storeRef.current.edges().bottom
+    if (beginningReached || cursor === null) return false
+    runPage('back', withFilter({ direction: 'back', limit: PAGE_LIMIT, cursor }), { resetIteration: true, attach: false })
+    return true
+  }, [runPage, withFilter])
+
+  const abandonInFlightPage = useCallback(() => {
+    pendingDirectionRef.current = null
+    pageRowsRef.current = []
+    cancel()
+  }, [cancel])
+
+  const narrowLoadedWindow = useCallback(
+    (predicate: (m: MessageOut) => boolean) => {
+      abandonInFlightPage()
+      pendingAnchorRef.current = null
+      setJumpTarget(null)
+      storeRef.current.retain(predicate)
+      liveBufferRef.current.retain(predicate)
+      if (closeInspectionsOfMissingRows()) resumeLiveAfterLastInspection()
+      const pageStillFull = storeRef.current.rows().length >= PAGE_LIMIT
+      if (pageStillFull || !scanBelowLoadedWindow()) {
+        setGestureRunning(false)
+        setContinueDirection(null)
+      }
+    },
+    [abandonInFlightPage, closeInspectionsOfMissingRows, resumeLiveAfterLastInspection, scanBelowLoadedWindow],
+  )
+
+  // The loaded window answers a new filter by itself when it holds every
+  // match of that filter for the range it covers: it was loaded unfiltered,
+  // or under a filter the new one only refines. Any other filter change
+  // needs rows the window never held, so it is read again.
+  // Only a window attached to the tail is narrowed: nothing newer is left
+  // unread above it, so scanning below it reaches every other match. A
+  // detached window can narrow to an empty list with matches above it that
+  // only a scroll could load, and an empty list cannot scroll.
   const applyFilter = useCallback(
     (text: string) => {
       const parsed = parseFilterQuery(text)
+      const loadedUnder = activeFilterApiRef.current
+      const loadedWindowHoldsEveryMatch =
+        parsed.api !== null &&
+        attachedRef.current &&
+        storeRef.current.edges().bottom !== null &&
+        (loadedUnder === null || refinesFilter(loadedUnder, parsed.api))
       predicateRef.current = parsed.predicate
       activeFilterApiRef.current = parsed.api
-      resetWindow(null)
-      const base = baseAnchorParams()
-      // A re-read from anything other than 'beginning' collapses to the
-      // 'default' context (matches v1.3: refiltering after an offset/
-      // timestamp jump reads from latest, not from the old jump target) —
-      // clears any stale offset/timestamp memory a later loadNewer
-      // fallback (see its own comment) might otherwise wrongly reuse.
-      if (anchorContextRef.current !== 'beginning') anchorContextRef.current = 'default'
-      // The settled window's anchor decides attached/detached exactly like a
-      // jump would: re-reading from 'beginning' is a historical window
-      // (detached, and the store's own bootstrap opt below matches); every
-      // other context is attached (back/latest).
-      const attach = anchorContextRef.current !== 'beginning'
-      runPage(base.direction, withFilter(base), { resetIteration: true, attach })
+      if (loadedWindowHoldsEveryMatch) narrowLoadedWindow(parsed.predicate)
+      else rereadWindow()
       bump()
     },
-    [resetWindow, runPage, baseAnchorParams, withFilter],
+    [narrowLoadedWindow, rereadWindow],
   )
 
   const [filterText, setFilterText] = useState('')
@@ -737,16 +787,16 @@ export function Timeline({
   // jump's freshly loaded window and highlight — the later-clicked jump
   // undone by the earlier-typed filter, inverting intent order.
   const filterDebounceIdRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // Hold while composing (spec, owner ruling 2026-08-17): an open proposals
-  // dropdown or a `value.`-path still missing its operator means the user
-  // is mid-expression — applying the half-typed text would filter the
-  // window by it and destroy the very content the field proposals are
-  // extracted from. The hold releases (this effect re-runs) when the
-  // dropdown closes or the text stops being an operatorless field path.
+  // Hold while composing (spec, owner ruling 2026-08-17): the start of a
+  // key/value expression with its dropdown open, or a `value.` path still
+  // missing its operator, is half-typed text. Applying it would filter the
+  // window by it. Plain text is never held (owner ruling 2026-11-20): it is
+  // a search in its own right and its field suggestions are only on offer.
   const [proposalsOpen, setProposalsOpen] = useState(false)
   useEffect(() => {
     if (filterText === appliedFilterRef.current) return
-    if (proposalsOpen || isIncompleteFieldExpression(filterText)) return
+    const composing = (proposalsOpen && !proposalsAreOptional(filterText)) || isIncompleteFieldExpression(filterText)
+    if (composing) return
     const id = setTimeout(() => {
       filterDebounceIdRef.current = null
       appliedFilterRef.current = filterText
@@ -901,13 +951,20 @@ export function Timeline({
   // store rows, not the display `rows` above: `previewWithOverlay` mints a
   // fresh array every render, which would re-run extraction per keystroke
   // exactly while a scan is accumulating matches.
-  const fieldPathsCacheRef = useRef<{ rows: readonly MessageOut[]; paths: string[] } | null>(null)
+  // Field paths belong to the topic, not to the rows on screen: a search that
+  // empties the window must not take away the fields it was typed to find.
+  const knownFieldPathsRef = useRef<{ extractedFrom: readonly MessageOut[] | null; paths: string[] }>({
+    extractedFrom: null,
+    paths: [],
+  })
   const filterProposals = useCallback((text: string) => {
     const committed = storeRef.current.rows()
-    const cache = fieldPathsCacheRef.current
-    const paths = cache && cache.rows === committed ? cache.paths : extractFieldPaths(committed)
-    if (!cache || cache.rows !== committed) fieldPathsCacheRef.current = { rows: committed, paths }
-    return proposalsFor(text, paths)
+    const known = knownFieldPathsRef.current
+    if (known.extractedFrom !== committed) {
+      const paths = rememberFieldPaths(known.paths, extractFieldPaths(committed))
+      knownFieldPathsRef.current = { extractedFrom: committed, paths }
+    }
+    return proposalsFor(text, knownFieldPathsRef.current.paths)
   }, [])
 
   const handlePillClick = () => {
@@ -1100,13 +1157,9 @@ export function Timeline({
   // edges never advanced past them, and a later re-scroll re-scans this
   // same range from scratch).
   const handleCancelScan = () => {
-    pendingDirectionRef.current = null
-    if (pageRowsRef.current.length > 0) {
-      pageRowsRef.current = []
-      bump()
-    }
+    abandonInFlightPage()
     setGestureRunning(false)
-    cancel()
+    bump()
   }
 
   const continueScan = () => {

@@ -1163,3 +1163,52 @@ describe('createSlidingWindowStore — opposite-side anchor seed merges, never c
     expect(decodeCursor(s.edges().top!)).toEqual({ 0: 10 })
   })
 })
+
+describe('createSlidingWindowStore: retain', () => {
+  const isPartitionZero = (m: MessageOut) => m.partition === 0
+
+  it('drops the rows the predicate rejects and keeps the covered range and attachment as they were', () => {
+    const store = createSlidingWindowStore(100)
+    store.insertPage([mk(0, 11, 1100), mk(1, 6, 600), mk(0, 10, 1000)], 'back', null, encodeCursor({ 0: 10, 1: 6 }))
+    const bottomBefore = store.edges().bottom
+
+    store.retain(isPartitionZero)
+
+    expect(store.rows().map(key)).toEqual(['0:11', '0:10'])
+    expect(store.totalCount()).toBe(2)
+    expect(store.edges().bottom).toBe(bottomBefore)
+    expect(store.isAttached()).toBe(true)
+  })
+
+  it('keeping every row leaves rows() untouched', () => {
+    const store = createSlidingWindowStore(100)
+    store.insertPage([mk(0, 11, 1100)], 'back', null, encodeCursor({ 0: 11 }))
+    const rowsBefore = store.rows()
+
+    store.retain(() => true)
+
+    expect(store.rows()).toBe(rowsBefore)
+  })
+
+  it('a dropped row is forgotten, so a later page may deliver it again', () => {
+    const store = createSlidingWindowStore(100)
+    store.insertPage([mk(0, 11, 1100)], 'forward', null, encodeCursor({ 0: 12 }))
+    store.retain(() => false)
+
+    store.insertPage([mk(0, 11, 1100)], 'forward', null, encodeCursor({ 0: 12 }))
+
+    expect(store.rows().map(key)).toEqual(['0:11'])
+  })
+
+  it('a partition that loses all its rows keeps a top position, so a later scroll up still reads it', () => {
+    const store = createSlidingWindowStore(3)
+    store.insertPage([mk(0, 11, 1100), mk(0, 10, 1000)], 'back', null, encodeCursor({ 0: 10, 1: 5 }))
+    store.insertPage([mk(1, 4, 400)], 'back', { 0: 10, 1: 5 }, encodeCursor({ 0: 10, 1: 4 }))
+
+    store.retain(isPartitionZero)
+    store.insertPage([mk(0, 9, 900), mk(0, 8, 800)], 'back', { 0: 10, 1: 4 }, encodeCursor({ 0: 8, 1: 4 }))
+
+    expect(store.isAttached()).toBe(false)
+    expect(decodeCursor(store.edges().top!)).toEqual({ 0: 11, 1: 5 })
+  })
+})

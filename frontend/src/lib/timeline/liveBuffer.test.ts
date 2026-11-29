@@ -67,4 +67,29 @@ describe('createLiveBuffer', () => {
     expect(buf.overflowed).toBe(false)
     expect(buf.drain()).toEqual([])
   })
+
+  it('retain keeps only the matching messages and counts what is left', () => {
+    const buf = createLiveBuffer(5)
+    buf.push(mk(1))
+    buf.push(mk(2))
+    buf.push(mk(3))
+
+    buf.retain((m) => m.offset !== 2)
+
+    expect(buf.received).toBe(2)
+    expect(buf.overflowed).toBe(false)
+    expect(buf.drain()).toEqual([mk(1), mk(3)])
+  })
+
+  it('retain keeps the overflow flag: messages were lost before it ran', () => {
+    const buf = createLiveBuffer(2)
+    buf.push(mk(1))
+    buf.push(mk(2))
+    buf.push(mk(3))
+
+    buf.retain((m) => m.offset === 3)
+
+    expect(buf.received).toBe(1)
+    expect(buf.overflowed).toBe(true)
+  })
 })

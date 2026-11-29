@@ -110,3 +110,60 @@ describe('FilterInput combobox', () => {
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
   })
 })
+
+describe('FilterInput with optional proposals', () => {
+  const setup = () => {
+    const onChange = vi.fn()
+    render(
+      <FilterInput
+        value="sta"
+        onChange={onChange}
+        placeholder="filter…"
+        ariaLabel="filter"
+        proposals={() => ['value.state', 'value.status']}
+        optionalProposals={() => true}
+      />,
+    )
+    const input = screen.getByLabelText('filter')
+    fireEvent.focus(input)
+    return { input, onChange }
+  }
+
+  it('offers the rows with none selected', () => {
+    const { input } = setup()
+
+    const options = screen.getAllByRole('option')
+
+    expect(options.map((el) => el.getAttribute('aria-selected'))).toEqual(['false', 'false'])
+    expect(input).not.toHaveAttribute('aria-activedescendant')
+  })
+
+  it('Enter and Tab leave the typed text alone until a row is picked', () => {
+    const { input, onChange } = setup()
+
+    const enterLeftToBrowser = fireEvent.keyDown(input, { key: 'Enter' })
+    const tabLeftToBrowser = fireEvent.keyDown(input, { key: 'Tab' })
+
+    expect(onChange).not.toHaveBeenCalled()
+    expect(enterLeftToBrowser).toBe(true)
+    expect(tabLeftToBrowser).toBe(true)
+  })
+
+  it('ArrowDown picks the first row and Enter accepts it', () => {
+    const { input, onChange } = setup()
+
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(onChange).toHaveBeenCalledWith('value.state')
+  })
+
+  it('ArrowUp picks the last row', () => {
+    const { input, onChange } = setup()
+
+    fireEvent.keyDown(input, { key: 'ArrowUp' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(onChange).toHaveBeenCalledWith('value.status')
+  })
+})

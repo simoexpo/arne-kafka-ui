@@ -42,3 +42,18 @@ export function extractFieldPaths(rows: readonly MessageOut[], maxRows = 200, ma
   }
   return [...paths].sort()
 }
+
+const MAX_REMEMBERED_FIELD_PATHS = 2000
+
+export function rememberFieldPaths(
+  known: readonly string[],
+  seenNow: readonly string[],
+  cap = MAX_REMEMBERED_FIELD_PATHS,
+): string[] {
+  const remembered = new Set(known)
+  for (const path of seenNow) {
+    if (remembered.size >= cap) break
+    remembered.add(path)
+  }
+  return [...remembered].sort()
+}

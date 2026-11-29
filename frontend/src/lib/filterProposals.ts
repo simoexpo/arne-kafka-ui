@@ -76,30 +76,40 @@ function completeField(field: string, typed: string): string | null {
   return out === typed ? null : out
 }
 
-// Dropdown rows for the filter box:
-// pure function of the typed text and the known field paths (already sorted
-// by extractFieldPaths, `[]` canonical for arrays). Field rows replace the
-// bare `value.` row when fields are known; a quoted or completed-operator
-// input proposes nothing.
+const OPERATOR = /[:=<>]/
+
+function fieldRowsContaining(fragment: string, fields: readonly string[]): string[] {
+  const needle = fragment.toLowerCase()
+  return fields.filter((field) => field.toLowerCase().includes(needle)).map((field) => `value.${field}`)
+}
+
+function fieldRowsAfterValuePrefix(text: string, fields: readonly string[]): string[] {
+  const typed = text.slice('value.'.length)
+  if (OPERATOR.test(typed)) return []
+  const completions = fields
+    .map((field) => completeField(field, typed))
+    .filter((completed) => completed !== null)
+    .map((completed) => `value.${completed}`)
+  const alreadyTyped = text.toLowerCase()
+  const containing = fieldRowsContaining(typed, fields).filter((row) => row.toLowerCase() !== alreadyTyped)
+  return [...new Set([...completions, ...containing])]
+}
+
 export function proposalsFor(text: string, fields: readonly string[]): string[] {
   if (text === '' || text.startsWith('"')) return []
-  // Prefix matching mirrors the grammar's case-insensitive prefixes;
-  // proposals themselves stay canonical lowercase.
   const lower = text.toLowerCase()
-  if (lower.startsWith('value.')) {
-    const typed = text.slice('value.'.length)
-    if (/[:=<>]/.test(typed)) return []
-    const out: string[] = []
-    for (const f of fields) {
-      const completed = completeField(f, typed)
-      if (completed !== null) out.push(`value.${completed}`)
-    }
-    return out
-  }
-  if ('key'.startsWith(lower)) return ['key:', 'key=']
+  if (lower.startsWith('value.')) return fieldRowsAfterValuePrefix(text, fields)
+  if (OPERATOR.test(text)) return []
+  if ('key'.startsWith(lower)) return ['key:', 'key=', ...fieldRowsContaining(text, fields)]
   if ('value'.startsWith(lower)) {
-    const fieldRows = fields.map((f) => `value.${f}`)
-    return fieldRows.length > 0 ? ['value:', 'value=', ...fieldRows] : ['value:', 'value=', 'value.']
+    const everyField = fields.map((field) => `value.${field}`)
+    return everyField.length > 0 ? ['value:', 'value=', ...everyField] : ['value:', 'value=', 'value.']
   }
-  return []
+  return fieldRowsContaining(text, fields)
+}
+
+export function proposalsAreOptional(text: string): boolean {
+  const lower = text.toLowerCase()
+  const startsKeyOrValueExpression = 'key'.startsWith(lower) || 'value'.startsWith(lower) || lower.startsWith('value.')
+  return !startsKeyOrValueExpression
 }

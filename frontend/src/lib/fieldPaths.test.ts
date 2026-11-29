@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { MessageOut } from '../api/types'
-import { extractFieldPaths } from './fieldPaths'
+import { extractFieldPaths, rememberFieldPaths } from './fieldPaths'
 
 const row = (text: string, encoding: 'json' | 'utf8' | 'decode_error' = 'json'): MessageOut => ({
   partition: 0, offset: 0, timestamp_ms: 1, key: null, headers: [],
@@ -40,5 +40,23 @@ describe('extractFieldPaths', () => {
     expect(extractFieldPaths([deep], 200, 3)).toEqual([])
     const rows = [row('{"a":1}'), row('{"b":1}')]
     expect(extractFieldPaths(rows, 1)).toEqual(['a'])
+  })
+})
+
+describe('rememberFieldPaths', () => {
+  it('adds newly seen paths to the known ones, sorted and without duplicates', () => {
+    const known = ['status', 'user.name']
+
+    const remembered = rememberFieldPaths(known, ['amount', 'status'])
+
+    expect(remembered).toEqual(['amount', 'status', 'user.name'])
+  })
+
+  it('stops taking new paths once the cap is reached', () => {
+    const known = ['a', 'b']
+
+    const remembered = rememberFieldPaths(known, ['c', 'd'], 3)
+
+    expect(remembered).toEqual(['a', 'b', 'c'])
   })
 })

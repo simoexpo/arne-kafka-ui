@@ -319,6 +319,15 @@ export function isIncompleteFieldExpression(text: string): boolean {
   return prefixIs(text, 'value.') && unquotedOperatorIndex(text.slice('value.'.length)) === -1
 }
 
+const CONTAINS_KINDS: readonly TimelineFilterKind[] = ['contains', 'key_contains', 'value_contains', 'json_contains']
+
+// Every message `next` matches is also matched by `previous`.
+export function refinesFilter(previous: FilterQueryApi, next: FilterQueryApi): boolean {
+  const sameContainsOnSameField =
+    CONTAINS_KINDS.includes(next.filter) && next.filter === previous.filter && next.path === previous.path
+  return sameContainsOnSameField && next.q.toLowerCase().includes(previous.q.toLowerCase())
+}
+
 export function parseFilterQuery(text: string): ParsedFilterQuery {
   if (text === '') return { api: null, predicate: alwaysTrue }
 
