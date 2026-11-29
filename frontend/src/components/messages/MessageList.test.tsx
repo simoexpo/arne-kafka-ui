@@ -42,6 +42,24 @@ describe('MessageList', () => {
     const marked = screen.getAllByTestId('message-row')[2]
     expect(marked.querySelector('[data-testid="ts-inversion"]')).toBeInTheDocument()
   })
+  it('pads every row to the widest partition and offset loaded', () => {
+    render(<MessageList messages={[msg({ partition: 11, offset: 1048576 }), msg({ partition: 2, offset: 98 })]} />)
+    const widths = (text: string) =>
+      Array.from(screen.getByText(text).querySelectorAll<HTMLElement>('[aria-hidden="true"]')).map((s) => s.style.width)
+    expect(widths('p11·1048576')).toEqual([])
+    expect(widths('p2·98')).toEqual(['1ch', '5ch'])
+  })
+  it('holds the inversion slot open on the other rows while one row is out of order', () => {
+    const rows = [
+      msg({ partition: 1, offset: 5, timestamp_ms: 80 }),
+      msg({ partition: 0, offset: 2, timestamp_ms: 50 }),
+      msg({ partition: 0, offset: 1, timestamp_ms: 100 }),
+    ]
+    const { rerender } = render(<MessageList messages={rows} />)
+    expect(screen.getAllByTestId('ts-inversion-slot')).toHaveLength(2)
+    rerender(<MessageList messages={rows.slice(0, 2)} />)
+    expect(screen.queryAllByTestId('ts-inversion-slot')).toHaveLength(0)
+  })
   it('null timestamps neither get marked nor mark their neighbors', () => {
     const rows = [
       msg({ partition: 0, offset: 3, timestamp_ms: null }),

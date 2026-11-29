@@ -1,8 +1,9 @@
-import { forwardRef, useImperativeHandle, useRef } from 'react'
+import { forwardRef, useImperativeHandle, useMemo, useRef } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import type { MessageOut } from '../../api/types'
 import { rowKey } from '../../lib/timeline/rowKey'
 import { MessageRow } from './MessageRow'
+import { positionColumn, timestampNewerThanRowAbove } from '../../lib/positionColumn'
 
 const NO_EXPANDED_KEYS: ReadonlySet<string> = new Set()
 const noopToggleExpand = () => {}
@@ -124,6 +125,7 @@ export const MessageList = forwardRef<
     // existed the first time this handle was created.
     [virtualizer],
   )
+  const column = useMemo(() => positionColumn(messages), [messages])
   if (messages.length === 0) {
     return <p className="p-4 text-sm text-zinc-500">no messages</p>
   }
@@ -149,12 +151,7 @@ export const MessageList = forwardRef<
       <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
         {virtualizer.getVirtualItems().map((item) => {
           const m = messages[item.index]
-          const prev = item.index > 0 ? messages[item.index - 1] : null
-          const tsInverted =
-            prev !== null &&
-            m.timestamp_ms !== null &&
-            prev.timestamp_ms !== null &&
-            m.timestamp_ms > prev.timestamp_ms
+          const tsInverted = timestampNewerThanRowAbove(messages, item.index)
           const isJumpTarget =
             jumpTarget != null && m.partition === jumpTarget.partition && m.offset === jumpTarget.offset
           const key = rowKey(m.partition, m.offset)
@@ -177,6 +174,7 @@ export const MessageList = forwardRef<
               <MessageRow
                 message={m}
                 tsInverted={tsInverted}
+                positionColumn={column}
                 isJumpTarget={isJumpTarget}
                 expanded={expandedKeys.has(key)}
                 onToggle={() => onToggleExpand(m.partition, m.offset)}

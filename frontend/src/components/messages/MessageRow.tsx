@@ -1,11 +1,17 @@
 import type { KeyboardEvent } from 'react'
 import type { MessageOut } from '../../api/types'
 import { formatTimestamp } from '../../lib/format'
+import type { PositionColumn } from '../../lib/positionColumn'
 import { republishable } from '../../lib/republish'
 import { useTimeDisplayMode } from '../../lib/timeDisplayMode'
 import { EncodingBadge } from './EncodingBadge'
 import { PayloadView } from './PayloadView'
 import { PILL_SHAPE } from './pillShape'
+
+function Spacer({ chars }: { chars: number }) {
+  if (chars <= 0) return null
+  return <span aria-hidden="true" className="inline-block" style={{ width: `${chars}ch` }} />
+}
 
 export function MessageRow({
   message,
@@ -15,6 +21,7 @@ export function MessageRow({
   onToggle,
   cluster,
   onRepublish,
+  positionColumn,
 }: {
   message: MessageOut
   tsInverted?: boolean
@@ -35,6 +42,7 @@ export function MessageRow({
   expanded: boolean
   onToggle: () => void
   onRepublish?: (message: MessageOut) => void
+  positionColumn?: PositionColumn
 }) {
   const timeDisplayMode = useTimeDisplayMode()
   const ts = message.timestamp_ms === null ? '—' : formatTimestamp(message.timestamp_ms, timeDisplayMode)
@@ -108,7 +116,16 @@ export function MessageRow({
             <path d="M8 1.5 15 14H1L8 1.5Zm0 4.5a.75.75 0 0 0-.75.75v3a.75.75 0 0 0 1.5 0v-3A.75.75 0 0 0 8 6Zm0 6a1 1 0 1 0 0 2 1 1 0 0 0 0-2Z" />
           </svg>
         )}
-        <span className="whitespace-nowrap text-zinc-500">{`p${message.partition}·${message.offset}`}</span>
+        {positionColumn?.reservesInversionSlot && !tsInverted && (
+          <span data-testid="ts-inversion-slot" aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+        )}
+        <span className="whitespace-nowrap text-zinc-500">
+          p
+          <Spacer chars={(positionColumn?.partitionDigits ?? 0) - String(message.partition).length} />
+          {message.partition}·
+          <Spacer chars={(positionColumn?.offsetDigits ?? 0) - String(message.offset).length} />
+          {message.offset}
+        </span>
         <span className="max-w-40 truncate">{message.key?.text ?? '∅'}</span>
         <span className={`min-w-0 flex-1 truncate ${isError ? 'text-red-600 dark:text-red-400' : ''}`}>
           {isError ? message.value?.error : preview}

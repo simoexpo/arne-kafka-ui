@@ -79,6 +79,33 @@ describe('MessageRow', () => {
     expect(button).toHaveAttribute('title', 'the value is bytes: what is shown is not the bytes that were written')
   })
 
+  const spacerWidths = (position: HTMLElement) =>
+    Array.from(position.querySelectorAll<HTMLElement>('[aria-hidden="true"]')).map((spacer) => spacer.style.width)
+
+  it('pads partition and offset to the column it is given, keeping the text whole', () => {
+    const column = { partitionDigits: 2, offsetDigits: 7, reservesInversionSlot: false }
+    render(<MessageRow message={msg()} expanded={false} onToggle={() => {}} positionColumn={column} />)
+    expect(spacerWidths(screen.getByText('p2·1337'))).toEqual(['1ch', '3ch'])
+  })
+
+  it('pads nothing when its numbers already fill the column, or when it is given none', () => {
+    const column = { partitionDigits: 1, offsetDigits: 4, reservesInversionSlot: false }
+    const { rerender } = render(<MessageRow message={msg()} expanded={false} onToggle={() => {}} positionColumn={column} />)
+    expect(spacerWidths(screen.getByText('p2·1337'))).toEqual([])
+    rerender(<MessageRow message={msg()} expanded={false} onToggle={() => {}} />)
+    expect(spacerWidths(screen.getByText('p2·1337'))).toEqual([])
+  })
+
+  it('keeps the inversion slot empty on an in-order row when the column reserves it', () => {
+    const column = { partitionDigits: 1, offsetDigits: 4, reservesInversionSlot: true }
+    const { rerender } = render(<MessageRow message={msg()} expanded={false} onToggle={() => {}} positionColumn={column} />)
+    expect(screen.getByTestId('ts-inversion-slot')).toBeInTheDocument()
+    expect(screen.queryByTestId('ts-inversion')).not.toBeInTheDocument()
+    rerender(<MessageRow message={msg()} tsInverted expanded={false} onToggle={() => {}} positionColumn={column} />)
+    expect(screen.queryByTestId('ts-inversion-slot')).not.toBeInTheDocument()
+    expect(screen.getByTestId('ts-inversion')).toBeInTheDocument()
+  })
+
   it('shows offset, key and value preview collapsed', () => {
     render(<MessageRow message={msg()} expanded={false} onToggle={() => {}} />)
     expect(screen.getByText('p2·1337')).toBeInTheDocument()
