@@ -47,6 +47,27 @@ describe('StalenessChip', () => {
     expect(chip).toHaveAttribute('data-staleness', 'failed')
     expect(chip.className).toMatch(/red/)
   })
+  it.each([
+    [40_000, 'fresh'],
+    [108_000, 'fresh'],
+    [109_000, 'aging'],
+    [360_000, 'aging'],
+    [361_000, 'stale'],
+  ])('polled every 30s, data %i ms old is %s: the thresholds follow the poll', (age, tier) => {
+    const { container } = render(<StalenessChip asOf={1_000_000} now={1_000_000 + age} polledEveryMs={30_000} />)
+
+    expect(container.querySelector('[data-staleness]')).toHaveAttribute('data-staleness', tier)
+  })
+  it.each([
+    [36_000, 'fresh'],
+    [37_000, 'aging'],
+    [120_000, 'aging'],
+    [121_000, 'stale'],
+  ])('polled every 10s unless told otherwise, data %i ms old is %s', (age, tier) => {
+    const { container } = render(<StalenessChip asOf={1_000_000} now={1_000_000 + age} />)
+
+    expect(container.querySelector('[data-staleness]')).toHaveAttribute('data-staleness', tier)
+  })
   it('failed with no data yet still reports failed', () => {
     render(<StalenessChip asOf={null} now={1_000} failed />)
     const chip = screen.getByText('no data yet')

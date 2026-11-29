@@ -11,6 +11,8 @@ import { Switch } from '../components/Switch'
 import { Hint } from '../components/Hint'
 import { matchesEveryTerm } from '../lib/nameMatch'
 
+const POLL_MS = 30_000
+
 /// FE windowing over the single topics response: no broker or API cost, only
 /// how many rows are mounted at once.
 const RENDER_STEP = 100
@@ -21,7 +23,7 @@ export function TopicsView({ cluster }: { cluster: string }) {
   const topics = useQuery({
     queryKey: ['topics', cluster],
     queryFn: ({ signal }) => getTopics(cluster, signal),
-    refetchInterval: 30_000,
+    refetchInterval: POLL_MS,
   })
   const matching = useMemo(() => {
     return (topics.data?.topics ?? [])
@@ -38,7 +40,7 @@ export function TopicsView({ cluster }: { cluster: string }) {
     <div className="flex h-full min-h-0 flex-col gap-4">
       <div className="flex items-center gap-3">
         <h1 className="text-lg font-semibold">Topics</h1>
-        <StalenessChip asOf={topics.data?.as_of ?? null} refreshing={topics.isFetching} failed={topics.isError} />
+        <StalenessChip asOf={topics.data?.as_of ?? null} refreshing={topics.isFetching} failed={topics.isError} polledEveryMs={POLL_MS} />
       </div>
       <div className="flex items-center gap-4">
         <FilterInput

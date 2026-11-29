@@ -21,6 +21,13 @@ beforeEach(() => {
 })
 
 describe('SchemaView', () => {
+  it('data one late poll old is still fresh: the chip follows the 30s poll of this page', async () => {
+    vi.mocked(client.getSubjects).mockResolvedValue({ subjects: [], as_of: Date.now() - 50_000 })
+    await renderWithRouter(<SchemaView cluster="prod" />, { initialPath: '/c/prod/schemas' })
+
+    expect(await screen.findByText(/^5\ds ago$/)).toHaveAttribute('data-staleness', 'fresh')
+  })
+
   // A registry panel with Stat tiles, mirroring Overview's cluster panel —
   // the one shared idiom for "infrastructure facts up top" (owner ruling
   // 2026-08-18). The URL renders as a mono line like Overview's brokers.

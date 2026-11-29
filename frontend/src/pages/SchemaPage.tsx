@@ -8,17 +8,19 @@ import { Panel } from '../components/Panel'
 import { StalenessChip } from '../components/StalenessChip'
 import { Stat } from '../components/Stat'
 
+const POLL_MS = 30_000
+
 export function SchemaView({ cluster }: { cluster: string }) {
   const [filter, setFilter] = useState('')
   const subjects = useQuery({
     queryKey: ['subjects', cluster],
     queryFn: ({ signal }) => getSubjects(cluster, signal),
-    refetchInterval: 30_000,
+    refetchInterval: POLL_MS,
   })
   const settings = useQuery({
     queryKey: ['registry-settings', cluster],
     queryFn: ({ signal }) => getRegistrySettings(cluster, signal),
-    refetchInterval: 30_000,
+    refetchInterval: POLL_MS,
   })
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase()
@@ -29,7 +31,7 @@ export function SchemaView({ cluster }: { cluster: string }) {
     <div className="h-full space-y-4 overflow-y-auto">
       <div className="flex items-center gap-3">
         <h1 className="text-lg font-semibold">Schemas</h1>
-        <StalenessChip asOf={subjects.data?.as_of ?? null} refreshing={subjects.isFetching} failed={subjects.isError} />
+        <StalenessChip asOf={subjects.data?.as_of ?? null} refreshing={subjects.isFetching} failed={subjects.isError} polledEveryMs={POLL_MS} />
       </div>
       {/* Mirrors Overview's cluster panel — the shared idiom for
           infrastructure facts up top (owner ruling 2026-08-18). Panel also

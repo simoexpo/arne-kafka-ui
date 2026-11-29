@@ -40,6 +40,13 @@ const topics = {
 }
 
 describe('TopicsView', () => {
+  it('data one late poll old is still fresh: the chip follows the 30s poll of this page', async () => {
+    vi.mocked(client.getTopics).mockResolvedValue({ ...topics, as_of: Date.now() - 50_000 })
+    await renderWithRouter(<TopicsView cluster="prod" />, { initialPath: '/c/prod/topics' })
+
+    expect(await screen.findByText(/^5\ds ago$/)).toHaveAttribute('data-staleness', 'fresh')
+  })
+
   it('lists topics, hides internal by default, links to detail via SPA navigation', async () => {
     vi.mocked(client.getTopics).mockResolvedValue(topics)
     await renderWithRouter(<TopicsView cluster="prod" />, { initialPath: '/c/prod/topics/orders' })

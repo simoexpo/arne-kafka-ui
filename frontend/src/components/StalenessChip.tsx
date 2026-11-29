@@ -1,20 +1,21 @@
 import { useEffect, useState } from 'react'
 import { formatAgo } from '../lib/format'
 
-const AGING_THRESHOLD_MS = 36_000
-const STALE_THRESHOLD_MS = 120_000
+const USUAL_POLL_MS = 10_000
+const POLLS_UNTIL_AGING = 3.6
+const POLLS_UNTIL_STALE = 12
 
 type Tier = 'fresh' | 'aging' | 'stale' | 'refreshing' | 'failed'
 
 // Precedence: failed > refreshing > age-based tiers. A query that just
 // errored is the loudest signal regardless of anything else.
-function tierOf(asOf: number | null, now: number, refreshing: boolean, failed: boolean): Tier | null {
+function tierOf(asOf: number | null, now: number, refreshing: boolean, failed: boolean, polledEveryMs: number): Tier | null {
   if (failed) return 'failed'
   if (asOf === null) return null
   if (refreshing) return 'refreshing'
   const delta = now - asOf
-  if (delta > STALE_THRESHOLD_MS) return 'stale'
-  if (delta > AGING_THRESHOLD_MS) return 'aging'
+  if (delta > polledEveryMs * POLLS_UNTIL_STALE) return 'stale'
+  if (delta > polledEveryMs * POLLS_UNTIL_AGING) return 'aging'
   return 'fresh'
 }
 
@@ -35,11 +36,13 @@ export function StalenessChip({
   now,
   refreshing = false,
   failed = false,
+  polledEveryMs = USUAL_POLL_MS,
 }: {
   asOf: number | null
   now?: number
   refreshing?: boolean
   failed?: boolean
+  polledEveryMs?: number
 }) {
   const [tick, setTick] = useState(() => now ?? Date.now())
   useEffect(() => {
@@ -48,7 +51,7 @@ export function StalenessChip({
     return () => clearInterval(id)
   }, [now])
   const current = now ?? tick
-  const tier = tierOf(asOf, current, refreshing, failed)
+  const tier = tierOf(asOf, current, refreshing, failed, polledEveryMs)
   return (
     <span
       className={`rounded-full border px-2 py-0.5 text-xs ${TIER_CLASSES[tier ?? 'fresh']}`}
