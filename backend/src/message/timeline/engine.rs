@@ -222,17 +222,18 @@ pub struct PageRequest {
     pub starts_a_new_scan: bool,
 }
 
-/// The record span this chunk may request per partition: `limit` for an
-/// unfiltered page's very first chunk (so an ordinary "give me the latest
-/// 100" costs one small fetch instead of a whole chunk's worth of records
-/// on the off chance a hole is nearby), otherwise this chunk's share of
-/// `chunk_records`, capped to its share of the remaining budget, split
-/// only among partitions still active in `direction` (a partition already
-/// at its edge contributes no window and must not dilute everyone
+/// The record span this chunk may request per partition. An unfiltered
+/// page asks what `offsets_asked_of_each_partition` says, which is `limit`
+/// on its very first chunk (so an ordinary "give me the latest 100" costs
+/// one small fetch instead of a whole chunk's worth of records on the off
+/// chance a hole is nearby). A filtered scan asks its share of
+/// `chunk_records`. Either is capped to its share of the remaining budget,
+/// split only among partitions still active in `direction` (a partition
+/// already at its edge contributes no window and must not dilute everyone
 /// else's share).
 fn chunk_span(
     filter: &Option<Filter>,
-    rows_needed: u64,
+    offsets_asked_of_an_unfiltered_page: u64,
     remaining_budget: u64,
     active_partitions: u64,
     // What this link has been observed to deliver inside the fetch deadline
@@ -244,21 +245,48 @@ fn chunk_span(
 ) -> u64 {
     let per_partition_share = (remaining_budget / active_partitions.max(1)).max(1);
     let base_span = if filter.is_none() {
-        // The page's whole count, from every partition. It fetches
-        // `rows × partitions` records to show `rows`, which is real waste on
-        // a wide topic — but it is also the depth at which the k-way merge
-        // below can always order what it holds, so a page is ONE chunk and
-        // one connection. Asking for less was measured on a real link
-        // (2026-08-28) and lost: with a consumer built per fetch — the only
-        // discipline that never skips records — chunk COUNT dominates, and a
-        // second chunk costs far more than the records it saves. The
-        // over-fetch is softened by keeping what a page does not show (see
-        // `timeline::leftovers`).
-        rows_needed.max(1)
+        // Every partition is asked for the page's whole count, not its
+        // share of it: real waste on a wide topic, but asking for less was
+        // measured on a real link (2026-08-28) and lost. With a consumer
+        // built per fetch, the only discipline that never skips records,
+        // chunk COUNT dominates, and a second chunk costs far more than
+        // the records it saves. The over-fetch is softened by keeping what
+        // a page does not show (see `timeline::leftovers`).
+        offsets_asked_of_an_unfiltered_page.max(1)
     } else {
         scan_span(chunk_records, active_partitions)
     };
     base_span.min(per_partition_share).min(span_ceiling).max(1)
+}
+
+/// Offsets are not records: transaction markers and compaction leave
+/// offsets that hold nothing, so a page asks for as many offsets per row
+/// as it has had to scan so far.
+fn offsets_expected_to_hold(rows_needed: u64, offsets_scanned: u64, rows_found: u64) -> u64 {
+    if offsets_scanned <= rows_found {
+        return rows_needed;
+    }
+    rows_needed.saturating_mul(offsets_scanned).div_ceil(rows_found.max(1))
+}
+
+/// A whole page's worth, because asking only for the rows still needed
+/// comes back short wherever the empty offsets run denser than the page
+/// has seen so far. What that reads beyond those rows is only worth
+/// reading if the next page can be served from it.
+fn offsets_asked_of_each_partition(for_the_whole_page: u64, for_the_rows_needed: u64, active_partitions: u64) -> u64 {
+    let kept_for_the_next_page = leftovers::LEFTOVER_CAP as u64 / active_partitions.max(1);
+    for_the_whole_page.min(kept_for_the_next_page).max(for_the_rows_needed)
+}
+
+/// A partition served from memory that runs dry ends the chunk early and
+/// costs another fetch, so one holding few records joins the fetch the
+/// chunk makes anyway. Its even share of the rows still needed is too
+/// little, since rows fall unevenly; all of them is too much on a wide
+/// topic, where every partition would be fetched again.
+fn fewest_kept_records_served_beside_a_fetch(rows_needed: u64, active_partitions: u64) -> usize {
+    const TIMES_ITS_EVEN_SHARE: u64 = 3;
+    let even_share = rows_needed.div_ceil(active_partitions.max(1));
+    even_share.saturating_mul(TIMES_ITS_EVEN_SHARE).min(rows_needed) as usize
 }
 
 /// Partitions with ground left to cover in `direction` — the ones that will
@@ -854,9 +882,14 @@ async fn page_loop(
 
         let remaining_budget = budget - total_scanned;
         let active = active_partitions(&cur_positions, &watermarks, direction);
+        let rows_needed = limit_u64.saturating_sub(total_matches);
         let span = chunk_span(
             &filter,
-            limit_u64.saturating_sub(total_matches),
+            offsets_asked_of_each_partition(
+                offsets_expected_to_hold(limit_u64, total_scanned, total_matches),
+                offsets_expected_to_hold(rows_needed, total_scanned, total_matches),
+                active,
+            ),
             remaining_budget,
             active,
             span_ceiling,
@@ -877,8 +910,13 @@ async fn page_loop(
 
         // What a previous page already fetched for exactly these
         // windows is served from memory; only the rest goes to Kafka.
+        let fewest_kept_records_served = if filter.is_none() {
+            fewest_kept_records_served_beside_a_fetch(rows_needed, active)
+        } else {
+            0
+        };
         let served = match carried.take() {
-            Some(l) => l.serve(direction, &windows),
+            Some(l) => l.serve(direction, &windows, fewest_kept_records_served),
             None => leftovers::Served::nothing(&windows),
         };
         let offsets_in_chunk = range::total(&windows);

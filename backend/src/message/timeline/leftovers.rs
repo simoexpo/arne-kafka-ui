@@ -63,26 +63,39 @@ impl Leftovers {
     /// a jump to elsewhere, a budget-capped window smaller than the
     /// region) falls through to a normal fetch. Consumes the store: served
     /// or not, a region is offered once.
-    pub fn serve(mut self, direction: Direction, windows: &[PartitionRange]) -> Served {
+    pub fn serve(
+        mut self,
+        direction: Direction,
+        windows: &[PartitionRange],
+        fewest_records_served_beside_a_fetch: usize,
+    ) -> Served {
         if direction != self.direction {
             return Served::nothing(windows);
         }
+        // The region must sit at the window's MOVING edge — the position
+        // the cursor advanced to — or it describes different ground and
+        // is no use here. Beyond that edge the two may differ in depth,
+        // and the intersection is what gets served: a region deeper than
+        // the window serves the window whole (completeness of a range
+        // implies completeness of any sub-range), a shallower one serves
+        // as far as it reaches and the chunk simply covers less ground.
+        let sits_at_the_moving_edge = |e: &LeftoverEntry, w: &PartitionRange| {
+            e.partition == w.partition
+                && match direction {
+                    Direction::Back => e.end == w.end,
+                    Direction::Forward => e.start == w.start,
+                }
+        };
+        let a_fetch_is_needed_anyway = windows
+            .iter()
+            .any(|w| !self.entries.iter().any(|e| sits_at_the_moving_edge(e, w)));
+        let fewest_records_served = if a_fetch_is_needed_anyway { fewest_records_served_beside_a_fetch } else { 0 };
         let mut served = Served::nothing(&[]);
         for w in windows {
-            // The region must sit at the window's MOVING edge — the position
-            // the cursor advanced to — or it describes different ground and
-            // is no use here. Beyond that edge the two may differ in depth,
-            // and the intersection is what gets served: a region deeper than
-            // the window serves the window whole (completeness of a range
-            // implies completeness of any sub-range), a shallower one serves
-            // as far as it reaches and the chunk simply covers less ground.
-            let fit = self.entries.iter().position(|e| {
-                e.partition == w.partition
-                    && match direction {
-                        Direction::Back => e.end == w.end,
-                        Direction::Forward => e.start == w.start,
-                    }
-            });
+            let fit = self
+                .entries
+                .iter()
+                .position(|e| sits_at_the_moving_edge(e, w) && e.records.len() >= fewest_records_served);
             match fit {
                 Some(i) => {
                     let e = self.entries.swap_remove(i);
@@ -196,7 +209,7 @@ mod tests {
             entries: vec![stash(0, 100, 150, &[100, 120, 149])],
         };
         // Next back page wants [50, 150): the region covers its top half.
-        let served = left.serve(Direction::Back, &[window(0, 50, 150), window(1, 50, 150)]);
+        let served = left.serve(Direction::Back, &[window(0, 50, 150), window(1, 50, 150)], 0);
         assert_eq!(
             served.windows,
             vec![window(0, 100, 150)],
@@ -220,7 +233,7 @@ mod tests {
             direction: Direction::Back,
             entries: vec![stash(0, 100, 150, &[100, 110, 120, 149])],
         };
-        let served = left.serve(Direction::Back, &[window(0, 110, 150)]);
+        let served = left.serve(Direction::Back, &[window(0, 110, 150)], 0);
         assert_eq!(
             served.windows,
             vec![window(0, 110, 150)],
@@ -236,6 +249,39 @@ mod tests {
     }
 
     #[test]
+    fn beside_a_partition_that_must_be_fetched_a_region_holding_too_few_records_is_fetched_too() {
+        let left = Leftovers {
+            direction: Direction::Back,
+            entries: vec![stash(0, 100, 150, &[120, 149])],
+        };
+        let served = left.serve(Direction::Back, &[window(0, 50, 150), window(1, 50, 150)], 3);
+        assert!(served.windows.is_empty());
+        assert_eq!(served.to_fetch, vec![window(0, 50, 150), window(1, 50, 150)]);
+    }
+
+    #[test]
+    fn beside_a_partition_that_must_be_fetched_a_region_holding_enough_records_is_served() {
+        let left = Leftovers {
+            direction: Direction::Back,
+            entries: vec![stash(0, 100, 150, &[110, 120, 149])],
+        };
+        let served = left.serve(Direction::Back, &[window(0, 50, 150), window(1, 50, 150)], 3);
+        assert_eq!(served.windows, vec![window(0, 100, 150)]);
+        assert_eq!(served.to_fetch, vec![window(1, 50, 150)]);
+    }
+
+    #[test]
+    fn regions_covering_every_window_are_served_however_few_records_they_hold() {
+        let left = Leftovers {
+            direction: Direction::Back,
+            entries: vec![stash(0, 100, 150, &[120, 149]), stash(1, 100, 150, &[149])],
+        };
+        let served = left.serve(Direction::Back, &[window(0, 50, 150), window(1, 50, 150)], 3);
+        assert_eq!(served.windows, vec![window(0, 100, 150), window(1, 100, 150)]);
+        assert!(served.to_fetch.is_empty());
+    }
+
+    #[test]
     fn a_region_not_at_the_edge_or_in_the_other_direction_falls_through_to_a_fetch() {
         let windows = [window(0, 50, 150)];
         // Wrong direction:
@@ -243,13 +289,13 @@ mod tests {
             direction: Direction::Back,
             entries: vec![stash(0, 100, 150, &[120])],
         };
-        assert!(left.serve(Direction::Forward, &windows).windows.is_empty());
+        assert!(left.serve(Direction::Forward, &windows, 0).windows.is_empty());
         // Right direction, wrong edge (a jump landed elsewhere):
         let left = Leftovers {
             direction: Direction::Back,
             entries: vec![stash(0, 100, 140, &[120])],
         };
-        let served = left.serve(Direction::Back, &windows);
+        let served = left.serve(Direction::Back, &windows, 0);
         assert!(served.windows.is_empty());
         assert_eq!(served.to_fetch, vec![window(0, 50, 150)]);
     }

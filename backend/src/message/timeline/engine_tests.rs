@@ -66,6 +66,87 @@ impl ScriptedSource {
         )
     }
 
+    fn with_two_empty_offsets_after_every_record(n: i64, partitions: i32) -> (Self, Vec<(i32, i64, i64)>) {
+        let (mut source, _) = Self::round_robin(n, partitions, 0);
+        for records in source.by_partition.values_mut() {
+            for (index, record) in records.iter_mut().enumerate() {
+                record.0 = index as i64 * 3;
+            }
+        }
+        let watermarks = (0..partitions)
+            .map(|p| (p, 0, source.by_partition[&p].len() as i64 * 3))
+            .collect();
+        (source, watermarks)
+    }
+
+    fn with_empty_offsets_in_uneven_runs(n: usize) -> (Self, Vec<(i32, i64, i64)>) {
+        const PARTITION_OF_EACH_RECORD: [i32; 24] = [1, 1, 2, 2, 0, 0, 0, 2, 2, 2, 2, 1, 1, 1, 1, 1, 0, 2, 0, 1, 1, 0, 1, 1];
+        const EMPTY_OFFSETS_BELOW_EACH_RECORD: [i64; 12] = [1, 0, 2, 5, 0, 1, 17, 0, 1, 3, 1, 8];
+        const RECORDS_IN_THE_DENSE_HEAD: usize = 25;
+        let (mut source, _) = Self::round_robin(1, 1, 0);
+        source.by_partition.clear();
+        let head_offset = 100_000;
+        let mut next_offset_down = HashMap::from([(0, head_offset), (1, head_offset), (2, head_offset)]);
+        let mut records_of = HashMap::from([(0, 0usize), (1, 0), (2, 0)]);
+        for newest_first in 0..n {
+            let partition = PARTITION_OF_EACH_RECORD[newest_first % PARTITION_OF_EACH_RECORD.len()];
+            let nth_in_partition = records_of[&partition];
+            let offset = next_offset_down[&partition] - 1;
+            let timestamp = 1_000_000 - newest_first as i64;
+            source.by_partition.entry(partition).or_default().insert(0, (offset, timestamp));
+            let empty_below = if nth_in_partition < RECORDS_IN_THE_DENSE_HEAD {
+                0
+            } else {
+                EMPTY_OFFSETS_BELOW_EACH_RECORD[(nth_in_partition + partition as usize) % EMPTY_OFFSETS_BELOW_EACH_RECORD.len()]
+            };
+            next_offset_down.insert(partition, offset - empty_below);
+            records_of.insert(partition, nth_in_partition + 1);
+        }
+        let watermarks = (0..3).map(|p| (p, source.by_partition[&p][0].0, head_offset)).collect();
+        (source, watermarks)
+    }
+
+    /// The first page ends exactly as the sparse partition's fetched
+    /// records run out, so that partition keeps nothing for the next page.
+    fn of_dense_partitions_and_a_sparse_one(page_size: i64, dense_partitions: i32, kept_on_the_first_dense_partition: i64) -> (Self, Vec<(i32, i64, i64)>) {
+        let offsets_at_the_top_the_older_sparse_records_stay_clear_of = 40;
+        assert!(kept_on_the_first_dense_partition <= page_size && page_size <= offsets_at_the_top_the_older_sparse_records_stay_clear_of);
+        let (mut source, _) = Self::round_robin(1, 1, 0);
+        let sparse_partition = dense_partitions;
+        let rows_of_the_first_dense_partition = page_size - kept_on_the_first_dense_partition;
+        let rows_of_the_sparse_partition = kept_on_the_first_dense_partition;
+        let first_dense: Vec<(i64, i64)> = (900..1_000)
+            .map(|offset| (offset, if offset >= 1_000 - rows_of_the_first_dense_partition { 9_500 + offset } else { 5_000 + offset }))
+            .collect();
+        let mut sparse: Vec<(i64, i64)> = (900..1_000 - offsets_at_the_top_the_older_sparse_records_stay_clear_of).step_by(3).map(|offset| (offset, offset)).collect();
+        sparse.extend((1_000 - rows_of_the_sparse_partition..1_000).map(|offset| (offset, 9_000 + offset)));
+        source.by_partition = HashMap::from([(0, first_dense), (sparse_partition, sparse)]);
+        for other_dense in 1..dense_partitions {
+            source.by_partition.insert(other_dense, (900..1_000).map(|offset| (offset, 2_000 + offset)).collect());
+        }
+        (source, (0..=dense_partitions).map(|p| (p, 900, 1_000)).collect())
+    }
+
+    fn with_one_partition_far_sparser_than_the_others(partitions: i32) -> (Self, Vec<(i32, i64, i64)>) {
+        let (mut source, mut watermarks) = Self::with_two_empty_offsets_after_every_record(200 * partitions as i64, partitions);
+        let sparse = source.by_partition.get_mut(&0).unwrap();
+        for (index, record) in sparse.iter_mut().enumerate() {
+            record.0 = index as i64 * 30;
+        }
+        watermarks[0] = (0, 0, sparse.len() as i64 * 30);
+        (source, watermarks)
+    }
+
+    fn values_newest_first(&self) -> Vec<String> {
+        let mut newest_first: Vec<(i64, i32, i64)> = self
+            .by_partition
+            .iter()
+            .flat_map(|(p, records)| records.iter().map(move |&(offset, timestamp)| (timestamp, *p, offset)))
+            .collect();
+        newest_first.sort_by(|a, b| b.cmp(a));
+        newest_first.into_iter().map(|(_, p, offset)| Self::value(p, offset)).collect()
+    }
+
     fn value(partition: i32, offset: i64) -> String {
         format!("p{partition}-o{offset}")
     }
@@ -246,17 +327,7 @@ async fn a_paged_walk_yields_every_record_exactly_once_even_when_fetches_come_up
             for deliver_cap in [0, 9, 23] {
                 let (source, watermarks) =
                     ScriptedSource::round_robin(120, partitions, deliver_cap);
-                let expected: Vec<String> = {
-                    let mut all: Vec<(i64, i32, i64)> = source
-                        .by_partition
-                        .iter()
-                        .flat_map(|(p, recs)| recs.iter().map(move |&(o, ts)| (ts, *p, o)))
-                        .collect();
-                    all.sort_by(|a, b| b.cmp(a)); // newest first
-                    all.into_iter()
-                        .map(|(_, p, o)| ScriptedSource::value(p, o))
-                        .collect()
-                };
+                let expected = source.values_newest_first();
                 let seen = walk_pages(Arc::new(source), watermarks, limit).await;
                 let unique: HashSet<&String> = seen.iter().collect();
                 assert_eq!(
@@ -319,16 +390,21 @@ async fn one_page_back(
     positions: Vec<(i32, i64)>,
     page: ScriptedPage,
     warm: fetch::WarmPage,
-) -> (fetch::WarmPage, Vec<(i32, i64)>) {
+) -> (fetch::WarmPage, Vec<(i32, i64)>, usize) {
     let (tx, mut rx) = mpsc::channel::<TimelineEvent>(256);
-    let positions_the_page_ended_on = tokio::spawn(async move {
+    let what_the_page_delivered = tokio::spawn(async move {
         let mut ended_on = Vec::new();
+        let mut rows = 0;
         while let Some(event) = rx.recv().await {
-            if let TimelineEvent::PageEnd { cursor: Some(cursor), .. } = event {
-                ended_on = Cursor::decode(&cursor).expect("our own cursor").positions;
+            match event {
+                TimelineEvent::Match(_) => rows += 1,
+                TimelineEvent::PageEnd { cursor: Some(cursor), .. } => {
+                    ended_on = Cursor::decode(&cursor).expect("our own cursor").positions;
+                }
+                _ => {}
             }
         }
-        ended_on
+        (ended_on, rows)
     });
     let req = PageRequest {
         positions,
@@ -350,11 +426,212 @@ async fn one_page_back(
     )
     .await
     .expect("the page must not error");
-    (warm, positions_the_page_ended_on.await.unwrap())
+    let (positions_the_page_ended_on, rows) = what_the_page_delivered.await.unwrap();
+    (warm, positions_the_page_ended_on, rows)
 }
 
 fn cold() -> fetch::WarmPage {
     fetch::WarmPage::cold("scripted-topic")
+}
+
+#[tokio::test]
+async fn an_unfiltered_page_over_a_topic_with_empty_offsets_takes_a_few_fetches_not_one_per_row() {
+    let (source, watermarks) = ScriptedSource::with_two_empty_offsets_after_every_record(3_000, 3);
+    let source = Arc::new(source);
+
+    one_page_back_from_the_head(source.clone(), &watermarks, ScriptedPage::unfiltered(100), cold()).await;
+
+    assert!(
+        source.calls.load(Ordering::SeqCst) <= 3,
+        "fetches: {}, offsets asked per fetch: {:?}",
+        source.calls.load(Ordering::SeqCst),
+        source.offsets_asked_per_fetch.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn the_next_page_over_a_topic_with_empty_offsets_takes_a_few_fetches_too() {
+    let (source, watermarks) = ScriptedSource::with_two_empty_offsets_after_every_record(3_000, 3);
+    let source = Arc::new(source);
+    let (warm, where_the_first_page_ended, _) =
+        one_page_back(source.clone(), &watermarks, head_of(&watermarks), ScriptedPage::unfiltered(100), cold()).await;
+    let fetches_of_the_first_page = source.calls.load(Ordering::SeqCst);
+
+    one_page_back(source.clone(), &watermarks, where_the_first_page_ended, ScriptedPage::unfiltered(100), warm).await;
+
+    let fetches_of_the_next_page = source.calls.load(Ordering::SeqCst) - fetches_of_the_first_page;
+    assert!(
+        fetches_of_the_next_page <= 3,
+        "fetches: {fetches_of_the_next_page}, offsets asked per fetch: {:?}",
+        source.offsets_asked_per_fetch.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_paged_walk_over_uneven_empty_offsets_yields_every_record_exactly_once() {
+    for limit in [7, 40, 100] {
+        let (source, watermarks) = ScriptedSource::with_empty_offsets_in_uneven_runs(700);
+        let expected = source.values_newest_first();
+
+        let seen = walk_pages(Arc::new(source), watermarks, limit).await;
+
+        assert_eq!(seen, expected, "limit={limit}");
+    }
+}
+
+async fn offsets_asked_by_the_first_fetch_of_the_second_page(page_size: usize, dense_partitions: i32, kept_on_the_first_dense_partition: i64) -> u64 {
+    let (source, watermarks) =
+        ScriptedSource::of_dense_partitions_and_a_sparse_one(page_size as i64, dense_partitions, kept_on_the_first_dense_partition);
+    let source = Arc::new(source);
+    let (warm, where_the_first_page_ended, _) =
+        one_page_back(source.clone(), &watermarks, head_of(&watermarks), ScriptedPage::unfiltered(page_size), cold()).await;
+    let fetches_of_the_first_page = source.calls.load(Ordering::SeqCst);
+    assert_eq!(fetches_of_the_first_page, 1);
+
+    one_page_back(source.clone(), &watermarks, where_the_first_page_ended, ScriptedPage::unfiltered(page_size), warm).await;
+
+    let asked = source.offsets_asked_per_fetch.lock().unwrap();
+    asked[fetches_of_the_first_page]
+}
+
+#[tokio::test]
+async fn a_new_page_over_two_partitions_fetches_again_the_one_whose_kept_records_cannot_hold_the_page() {
+    let page_size = 10;
+    let both_partitions = 2 * page_size as u64;
+    assert_eq!(offsets_asked_by_the_first_fetch_of_the_second_page(page_size, 1, 4).await, both_partitions);
+}
+
+#[tokio::test]
+async fn a_new_page_over_six_partitions_serves_from_memory_one_holding_three_times_its_share_of_the_page() {
+    let page_size = 12;
+    let the_sparse_partition_alone = page_size as u64;
+    assert_eq!(offsets_asked_by_the_first_fetch_of_the_second_page(page_size, 5, 6).await, the_sparse_partition_alone);
+}
+
+#[tokio::test]
+async fn a_new_page_over_six_partitions_fetches_again_one_holding_less_than_three_times_its_share() {
+    let page_size = 12;
+    let the_sparse_partition_and_the_thin_one = 2 * page_size as u64;
+    assert_eq!(offsets_asked_by_the_first_fetch_of_the_second_page(page_size, 5, 5).await, the_sparse_partition_and_the_thin_one);
+}
+
+#[tokio::test]
+async fn a_page_whose_rows_all_sit_on_a_partition_served_from_memory_takes_three_fetches() {
+    let page_size = 12;
+    let (source, watermarks) = ScriptedSource::of_dense_partitions_and_a_sparse_one(page_size as i64, 5, 6);
+    let source = Arc::new(source);
+    let (warm, where_the_first_page_ended, _) =
+        one_page_back(source.clone(), &watermarks, head_of(&watermarks), ScriptedPage::unfiltered(page_size), cold()).await;
+    let fetches_of_the_first_page = source.calls.load(Ordering::SeqCst);
+
+    let (_, _, rows) = one_page_back(source.clone(), &watermarks, where_the_first_page_ended, ScriptedPage::unfiltered(page_size), warm).await;
+
+    assert_eq!(rows, page_size);
+    assert_eq!(
+        source.calls.load(Ordering::SeqCst) - fetches_of_the_first_page,
+        3,
+        "offsets asked per fetch of the second page: {:?}",
+        &source.offsets_asked_per_fetch.lock().unwrap()[fetches_of_the_first_page..]
+    );
+}
+
+#[tokio::test]
+async fn a_paged_walk_over_many_partitions_with_a_sparse_one_yields_every_record_exactly_once() {
+    for limit in [40, 100] {
+        let (source, watermarks) = ScriptedSource::with_one_partition_far_sparser_than_the_others(20);
+        let expected = source.values_newest_first();
+
+        let seen = walk_pages(Arc::new(source), watermarks, limit).await;
+
+        assert_eq!(seen, expected, "limit={limit}");
+    }
+}
+
+#[test]
+fn up_to_three_partitions_a_served_partition_must_hold_all_the_rows_still_needed() {
+    assert_eq!(fewest_kept_records_served_beside_a_fetch(18, 1), 18);
+    assert_eq!(fewest_kept_records_served_beside_a_fetch(18, 2), 18);
+    assert_eq!(fewest_kept_records_served_beside_a_fetch(18, 3), 18);
+}
+
+#[test]
+fn from_four_partitions_a_served_partition_may_hold_fewer_than_the_rows_still_needed() {
+    assert_eq!(fewest_kept_records_served_beside_a_fetch(18, 4), 15);
+}
+
+#[test]
+fn over_many_partitions_a_served_partition_must_hold_three_times_its_share_of_the_rows_still_needed() {
+    assert_eq!(fewest_kept_records_served_beside_a_fetch(100, 12), 27);
+}
+
+#[tokio::test]
+async fn a_follow_up_fetch_over_many_partitions_asks_a_partition_only_its_part_of_what_is_kept_for_the_next_page() {
+    let partitions = 20;
+    let (source, watermarks) = ScriptedSource::with_one_partition_far_sparser_than_the_others(partitions);
+    let source = Arc::new(source);
+
+    one_page_back_from_the_head(source.clone(), &watermarks, ScriptedPage::unfiltered(100), cold()).await;
+
+    let asked = source.offsets_asked_per_fetch.lock().unwrap();
+    let the_sparse_partition_alone = leftovers::LEFTOVER_CAP as u64 / partitions as u64;
+    assert_eq!(asked[1], the_sparse_partition_alone, "{asked:?}");
+}
+
+#[test]
+fn a_follow_up_fetch_asks_each_partition_for_a_whole_page_when_the_surplus_can_be_kept() {
+    assert_eq!(offsets_asked_of_each_partition(300, 6, 3), 300);
+}
+
+#[test]
+fn a_follow_up_fetch_over_many_partitions_asks_only_what_can_be_kept_for_the_next_page() {
+    assert_eq!(offsets_asked_of_each_partition(300, 3, 50), 100);
+}
+
+#[test]
+fn a_follow_up_fetch_never_asks_for_less_than_the_rows_still_needed() {
+    assert_eq!(offsets_asked_of_each_partition(300, 150, 50), 150);
+}
+
+#[tokio::test]
+async fn every_page_over_a_topic_with_uneven_empty_offsets_takes_two_fetches_at_most() {
+    let (source, watermarks) = ScriptedSource::with_empty_offsets_in_uneven_runs(3_000);
+    let source = Arc::new(source);
+    let mut warm = cold();
+    let mut positions = head_of(&watermarks);
+    let mut fetches_per_page = Vec::new();
+    let mut rows_per_page = Vec::new();
+
+    for _ in 0..6 {
+        let fetches_before = source.calls.load(Ordering::SeqCst);
+        let rows;
+        (warm, positions, rows) = one_page_back(source.clone(), &watermarks, positions, ScriptedPage::unfiltered(100), warm).await;
+        fetches_per_page.push(source.calls.load(Ordering::SeqCst) - fetches_before);
+        rows_per_page.push(rows);
+    }
+
+    assert_eq!(rows_per_page, vec![100; 6]);
+
+    assert!(
+        fetches_per_page.iter().all(|&fetches| fetches <= 2),
+        "fetches per page: {fetches_per_page:?}, offsets asked per fetch: {:?}",
+        source.offsets_asked_per_fetch.lock().unwrap()
+    );
+}
+
+#[test]
+fn a_page_that_has_seen_no_empty_offsets_asks_for_the_rows_still_needed() {
+    assert_eq!(offsets_expected_to_hold(20, 80, 80), 20);
+    assert_eq!(offsets_expected_to_hold(100, 0, 0), 100);
+}
+
+#[test]
+fn a_page_that_scanned_three_offsets_per_row_asks_for_three_offsets_per_row_still_needed() {
+    assert_eq!(offsets_expected_to_hold(20, 240, 80), 60);
+}
+
+#[test]
+fn a_page_that_found_no_row_yet_asks_for_as_many_offsets_per_row_as_it_scanned() {
+    assert_eq!(offsets_expected_to_hold(100, 50, 0), 5_000);
 }
 
 #[test]
@@ -411,7 +688,7 @@ async fn after_a_stall_the_scan_climbs_back_to_half_the_chunk_that_stalled_not_t
 async fn a_scan_chunk_served_from_a_previous_pages_leftovers_does_not_double_the_next_one() {
     let (source, watermarks) = ScriptedSource::round_robin(20_000, 3, 0);
     let source = Arc::new(source);
-    let (warm_with_leftovers, where_the_browse_page_ended) = one_page_back(
+    let (warm_with_leftovers, where_the_browse_page_ended, _) = one_page_back(
         source.clone(),
         &watermarks,
         head_of(&watermarks),
@@ -461,7 +738,7 @@ async fn a_chunk_two_thirds_served_from_leftovers_counts_its_one_second_fetch_as
     let (mut source, watermarks) = ScriptedSource::round_robin(20_000, 3, 0);
     source.every_fetch_takes = Duration::from_secs(1);
     let source = Arc::new(source);
-    let (warm_with_leftovers, where_the_browse_page_ended) = one_page_back(
+    let (warm_with_leftovers, where_the_browse_page_ended, _) = one_page_back(
         source.clone(),
         &watermarks,
         head_of(&watermarks),
@@ -602,7 +879,7 @@ async fn a_new_scan_stops_doubling_at_the_record_ceiling() {
 async fn a_chunk_served_only_from_leftovers_is_not_counted_as_a_clean_chunk() {
     let (source, watermarks) = ScriptedSource::round_robin(20_000, 3, 0);
     let source = Arc::new(source);
-    let (mut warm_with_leftovers, where_the_browse_page_ended) = one_page_back(
+    let (mut warm_with_leftovers, where_the_browse_page_ended, _) = one_page_back(
         source.clone(),
         &watermarks,
         head_of(&watermarks),
