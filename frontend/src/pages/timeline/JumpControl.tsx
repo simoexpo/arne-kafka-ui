@@ -45,7 +45,7 @@ export function JumpControl({ onJump, partitionIds = [] }: { onJump: (target: Ju
 
   return (
     <div className="flex items-center gap-1 text-sm">
-      <div role="group" aria-label="jump to" className="flex items-center gap-1 rounded-full border border-zinc-300 p-0.5 dark:border-zinc-700">
+      <div role="group" aria-label="jump to" className="flex items-center gap-1 rounded-full border border-line-strong p-0.5">
         <button
           type="button"
           data-testid="jump-now"
@@ -54,7 +54,7 @@ export function JumpControl({ onJump, partitionIds = [] }: { onJump: (target: Ju
             setExpanded('none')
             onJump({ kind: 'now' })
           }}
-          className="rounded-full px-2 py-0.5 text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+          className="rounded-full px-2 py-0.5 text-zinc-600 hover:bg-raised dark:text-zinc-400"
         >
           now
         </button>
@@ -66,7 +66,7 @@ export function JumpControl({ onJump, partitionIds = [] }: { onJump: (target: Ju
             setExpanded('none')
             onJump({ kind: 'beginning' })
           }}
-          className="rounded-full px-2 py-0.5 text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+          className="rounded-full px-2 py-0.5 text-zinc-600 hover:bg-raised dark:text-zinc-400"
         >
           beginning
         </button>
@@ -76,7 +76,7 @@ export function JumpControl({ onJump, partitionIds = [] }: { onJump: (target: Ju
           aria-label="jump to offset"
           aria-expanded={expanded === 'offset'}
           onClick={() => setExpanded(expanded === 'offset' ? 'none' : 'offset')}
-          className="rounded-full px-2 py-0.5 text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+          className="rounded-full px-2 py-0.5 text-zinc-600 hover:bg-raised dark:text-zinc-400"
         >
           offset…
         </button>
@@ -86,7 +86,7 @@ export function JumpControl({ onJump, partitionIds = [] }: { onJump: (target: Ju
           aria-label="jump to timestamp"
           aria-expanded={expanded === 'timestamp'}
           onClick={() => setExpanded(expanded === 'timestamp' ? 'none' : 'timestamp')}
-          className="rounded-full px-2 py-0.5 text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+          className="rounded-full px-2 py-0.5 text-zinc-600 hover:bg-raised dark:text-zinc-400"
         >
           timestamp…
         </button>
@@ -101,7 +101,7 @@ export function JumpControl({ onJump, partitionIds = [] }: { onJump: (target: Ju
               aria-label="partition"
               value={partitionText}
               onChange={(e) => setPartitionText(e.target.value)}
-              className="rounded border border-zinc-300 px-1 py-0.5 dark:border-zinc-700 dark:bg-zinc-950"
+              className="rounded border border-line-strong bg-field px-1 py-0.5"
             >
               <option value="" disabled>partition</option>
               {partitionIds.map((id) => (
@@ -116,7 +116,7 @@ export function JumpControl({ onJump, partitionIds = [] }: { onJump: (target: Ju
               value={partitionText}
               onChange={(e) => setPartitionText(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && applyOffset()}
-              className="w-16 rounded border border-zinc-300 px-1 py-0.5 dark:border-zinc-700 dark:bg-zinc-950"
+              className="w-16 rounded border border-line-strong bg-field px-1 py-0.5"
             />
           )}
           <input
@@ -126,7 +126,7 @@ export function JumpControl({ onJump, partitionIds = [] }: { onJump: (target: Ju
             value={offsetText}
             onChange={(e) => setOffsetText(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && applyOffset()}
-            className="w-36 rounded border border-zinc-300 px-1 py-0.5 dark:border-zinc-700 dark:bg-zinc-950"
+            className="w-36 rounded border border-line-strong bg-field px-1 py-0.5"
           />
           <button
             type="button"
@@ -134,7 +134,7 @@ export function JumpControl({ onJump, partitionIds = [] }: { onJump: (target: Ju
             aria-label="apply offset jump"
             disabled={!offsetValid}
             onClick={applyOffset}
-            className="rounded border border-zinc-300 px-2 py-0.5 disabled:opacity-40 dark:border-zinc-700"
+            className="rounded border border-line-strong px-2 py-0.5 disabled:opacity-40"
           >
             jump
           </button>
@@ -168,7 +168,7 @@ export function JumpControl({ onJump, partitionIds = [] }: { onJump: (target: Ju
             aria-label="apply timestamp jump"
             disabled={!tsValid}
             onClick={applyTimestamp}
-            className="rounded border border-zinc-300 px-2 py-0.5 disabled:opacity-40 dark:border-zinc-700"
+            className="rounded border border-line-strong px-2 py-0.5 disabled:opacity-40"
           >
             jump
           </button>

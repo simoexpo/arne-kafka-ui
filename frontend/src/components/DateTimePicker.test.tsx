@@ -535,11 +535,12 @@ describe('DateTimePicker', () => {
     })
   })
 
-  it('the popover panel carries dark-mode classes alongside its light ones (both themes, no OS/browser dependency)', async () => {
+  it('the popover panel takes its background and border from the named theme colours, so it follows both themes', async () => {
     const user = userEvent.setup()
     render(<Picker />)
     await user.click(screen.getByTestId('datetime-picker-trigger'))
     const popover = screen.getByTestId('datetime-picker-popover')
-    expect(popover.className).toMatch(/\bdark:/)
+    expect(popover.className).toMatch(/\bbg-page\b/)
+    expect(popover.className).toMatch(/\bborder-line(-strong|-faint)?\b/)
   })
 })

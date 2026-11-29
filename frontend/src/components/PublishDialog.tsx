@@ -34,14 +34,14 @@ export function PublishDialog({ cluster, topic, onClose }: {
   const blocked = check.data?.blocked ?? null
   const canPublish =
     check.data !== undefined && blocked === null && parsed.error === null && parsed.messages.length > 0 && !send.isPending
-  const field = 'w-full rounded border border-zinc-300 bg-transparent px-2 py-1 font-mono dark:border-zinc-700'
+  const field = 'w-full rounded border border-line-strong bg-transparent px-2 py-1 font-mono'
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 py-12" onClick={onClose}>
       <div
         role="dialog"
         aria-label="publish messages"
-        className="flex max-h-[calc(100vh-6rem)] w-[56rem] max-w-[calc(100vw-2rem)] flex-col gap-4 rounded-lg border border-zinc-200 bg-white p-4 text-sm shadow-xl dark:border-zinc-700 dark:bg-zinc-950"
+        className="flex max-h-[calc(100vh-6rem)] w-[56rem] max-w-[calc(100vw-2rem)] flex-col gap-4 rounded-lg border border-line bg-page p-4 text-sm shadow-xl"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => { if (e.key === 'Escape') onClose() }}
       >

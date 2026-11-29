@@ -96,7 +96,7 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
       <div
         role="dialog"
         aria-label="reset offsets"
-        className="flex max-h-[calc(100vh-12rem)] w-[52rem] max-w-[calc(100vw-2rem)] flex-col gap-4 rounded-lg border border-zinc-200 bg-white p-4 text-sm shadow-xl dark:border-zinc-700 dark:bg-zinc-950"
+        className="flex max-h-[calc(100vh-12rem)] w-[52rem] max-w-[calc(100vw-2rem)] flex-col gap-4 rounded-lg border border-line bg-page p-4 text-sm shadow-xl"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => { if (e.key === 'Escape') onClose() }}
       >
@@ -121,7 +121,7 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
                     inputMode="numeric"
                     value={offsetText}
                     onChange={(e) => change(setOffsetText)(e.target.value)}
-                    className="w-32 rounded border border-zinc-300 bg-transparent px-2 py-1 font-mono dark:border-zinc-700"
+                    className="w-32 rounded border border-line-strong bg-transparent px-2 py-1 font-mono"
                   />
                 )}
                 {k === 'timestamp' && kind === 'timestamp' && (
@@ -145,7 +145,7 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
               aria-label="topic"
               value={topic ?? ''}
               onChange={(e) => change(setTopic)(e.target.value === '' ? null : e.target.value)}
-              className="rounded border border-zinc-300 bg-transparent px-2 py-1 font-mono dark:border-zinc-700"
+              className="rounded border border-line-strong bg-transparent px-2 py-1 font-mono"
             >
               <option value="">all topics</option>
               {topics.map((t) => <option key={t} value={t}>{t}</option>)}
@@ -173,7 +173,7 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
               </div>
               <div data-testid="reset-preview" className="max-h-48 overflow-y-auto">
                 <table className="w-full table-fixed break-all text-left font-mono">
-                  <thead className="sticky top-0 bg-white text-xs text-zinc-500 dark:bg-zinc-950">
+                  <thead className="sticky top-0 bg-page text-xs text-zinc-500">
                     <tr>
                       <th className="py-1">topic</th>
                       <th className="w-20">partition</th>
@@ -183,7 +183,7 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
                   </thead>
                   <tbody>
                     {rows.map((r) => (
-                      <tr key={`${r.topic}-${r.partition}`} data-testid="reset-row" className="border-t border-zinc-100 dark:border-zinc-800">
+                      <tr key={`${r.topic}-${r.partition}`} data-testid="reset-row" className="border-t border-line-faint">
                         <td className="py-1">{r.topic}</td>
                         <td>{r.partition}</td>
                         <td>{r.committed}</td>
@@ -221,7 +221,7 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
             {command && <CopyButton text={command} label="kafka-cli command" />}
             <span className="ml-auto"><CliFlavourToggle /></span>
           </div>
-          <pre data-testid="cli-command" className="whitespace-pre-wrap break-all rounded bg-zinc-100 p-2 font-mono text-xs dark:bg-zinc-900">
+          <pre data-testid="cli-command" className="whitespace-pre-wrap break-all rounded bg-surface p-2 font-mono text-xs">
             {command ?? (connection ? 'type an offset above, or edit a target in the preview' : 'connection details not loaded yet')}
           </pre>
           {edited && (
@@ -230,7 +230,7 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
                 reset.csv
                 <CopyButton text={resetOffsetsCsv(offsets)} label="reset.csv" />
               </div>
-              <pre data-testid="cli-csv" className="whitespace-pre-wrap break-all rounded bg-zinc-100 p-2 font-mono text-xs dark:bg-zinc-900">
+              <pre data-testid="cli-csv" className="whitespace-pre-wrap break-all rounded bg-surface p-2 font-mono text-xs">
                 {resetOffsetsCsv(offsets)}
               </pre>
             </>
@@ -242,7 +242,7 @@ export function ResetOffsetsDialog({ cluster, group, topics, connection, onClose
                 <CopyButton text={clientProperties(connection.sasl)} label="client.properties" />
                 <span>— fill in the credentials; Arne never writes them out</span>
               </div>
-              <pre data-testid="cli-properties" className="whitespace-pre-wrap break-all rounded bg-zinc-100 p-2 font-mono text-xs dark:bg-zinc-900">
+              <pre data-testid="cli-properties" className="whitespace-pre-wrap break-all rounded bg-surface p-2 font-mono text-xs">
                 {clientProperties(connection.sasl)}
               </pre>
             </>

@@ -13,7 +13,7 @@ describe('Sparkline', () => {
   it('tints the plot area so the chart region is visible', () => {
     render(<Sparkline points={[{ x: 1, y: 1 }, { x: 2, y: 3 }]} />)
     const rect = screen.getByRole('img', { name: /sparkline/i }).querySelector('rect')
-    expect(rect?.getAttribute('class')).toMatch(/fill-zinc-100/)
+    expect(rect?.getAttribute('class')).toMatch(/\bfill-raised\b/)
   })
 
   // Owner ruling 2026-08-22: with no axis labels the line heights read as

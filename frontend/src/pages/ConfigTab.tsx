@@ -108,7 +108,7 @@ function ConfigTable({ entries, testPrefix }: { entries: ConfigEntry[]; testPref
     <table className="w-full text-left text-sm">
       <tbody>
         {entries.map((c) => (
-          <tr key={c.name} data-testid={`${testPrefix}-${c.name}`} className="border-t border-zinc-100 dark:border-zinc-800">
+          <tr key={c.name} data-testid={`${testPrefix}-${c.name}`} className="border-t border-line-faint">
             <td className="py-1 font-mono">{c.name}</td>
             <td className="font-mono text-zinc-600 dark:text-zinc-400">{c.value ?? '—'}</td>
             <td className="text-right text-xs">

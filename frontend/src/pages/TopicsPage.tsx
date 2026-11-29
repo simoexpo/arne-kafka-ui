@@ -78,7 +78,7 @@ export function TopicsView({ cluster }: { cluster: string }) {
           </thead>
           <tbody>
             {visible.map((t) => (
-              <tr key={t.name} className="border-t border-zinc-100 dark:border-zinc-800">
+              <tr key={t.name} className="border-t border-line-faint">
                 <td className="py-1.5">
                   <span className="inline-flex items-center gap-1.5">
                     <Link

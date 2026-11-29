@@ -20,7 +20,7 @@ export function Panel({ title, action, error, loading, hasData, className, child
 }) {
   const failed = error != null
   return (
-    <section className={`rounded-lg border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950 ${className ?? ''}`}>
+    <section className={`rounded-lg border border-line bg-page p-4 ${className ?? ''}`}>
       {(title || action) && (
         <div data-testid="panel-header" className="mb-3 flex items-center justify-between gap-3">
           <h2 className="text-sm font-medium text-zinc-500 dark:text-zinc-400">{title}</h2>
@@ -88,7 +88,7 @@ function Skeleton() {
   return (
     <div className="space-y-2">
       {[0, 1, 2].map((i) => (
-        <div key={i} data-testid="skeleton" className="h-4 animate-pulse rounded bg-zinc-200 dark:bg-zinc-800" />
+        <div key={i} data-testid="skeleton" className="h-4 animate-pulse rounded bg-selected" />
       ))}
     </div>
   )

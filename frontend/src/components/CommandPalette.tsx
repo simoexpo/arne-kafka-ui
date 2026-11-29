@@ -24,7 +24,7 @@ export function PaletteView({ items, onNavigate, onClose }: {
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 pt-24" onClick={onClose}>
       <div
-        className="w-[32rem] rounded-lg border border-zinc-200 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-950"
+        className="w-[32rem] rounded-lg border border-line bg-page shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
         <input
@@ -42,13 +42,13 @@ export function PaletteView({ items, onNavigate, onClose }: {
             }
           }}
           placeholder="jump to topic, group, cluster…"
-          className="w-full border-b border-zinc-200 bg-transparent px-4 py-3 text-sm outline-none dark:border-zinc-700"
+          className="w-full border-b border-line bg-transparent px-4 py-3 text-sm outline-none"
         />
         <ul id="palette-list" role="listbox" className="max-h-80 overflow-y-auto p-1">
           {matches.map((m) => (
             <li key={`${m.kind}:${m.to}`} role="option" aria-selected={false}>
               <button
-                className="flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                className="flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-sm hover:bg-raised"
                 onClick={() => { onNavigate(m.to); onClose() }}
               >
                 <span className="w-14 text-xs uppercase text-zinc-400">{m.kind}</span>

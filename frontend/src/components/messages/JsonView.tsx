@@ -118,7 +118,7 @@ function CollapsibleNode({
       </summary>
       {isOpen && (
         <>
-          <div className="border-l border-zinc-200 pl-3 dark:border-zinc-800">
+          <div className="border-l border-line pl-3">
             {entries.map(([k, v], i) => (
               <div key={isArray ? i : k}>
                 <JsonNode

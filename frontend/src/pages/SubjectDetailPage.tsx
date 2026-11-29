@@ -39,7 +39,7 @@ function SchemaTypeBadge({ schemaType }: { schemaType: string }) {
   const encoding = SCHEMA_TYPE_ENCODING[schemaType as keyof typeof SCHEMA_TYPE_ENCODING]
   if (encoding !== undefined) return <EncodingBadge encoding={encoding} />
   return (
-    <span className="rounded border border-zinc-300 px-1.5 py-0.5 font-mono text-xs text-zinc-600 dark:border-zinc-700 dark:text-zinc-400">
+    <span className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-xs text-zinc-600 dark:text-zinc-400">
       {schemaType}
     </span>
   )
@@ -75,7 +75,7 @@ function CompatibilityTab({ cluster, subject, schemaType }: { cluster: string; s
       <div className="flex min-h-0 flex-1 flex-col gap-3">
         <div className="flex items-center gap-1.5 text-sm text-zinc-500">
           compatibility level
-          <span className="rounded border border-zinc-300 px-1.5 py-0.5 font-mono text-xs text-zinc-600 dark:border-zinc-700 dark:text-zinc-400">
+          <span className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-xs text-zinc-600 dark:text-zinc-400">
             {level.data?.level}
           </span>
         </div>
@@ -93,7 +93,7 @@ function CompatibilityTab({ cluster, subject, schemaType }: { cluster: string; s
               check.reset()
             }}
             placeholder="paste a candidate schema…"
-            className="min-h-0 w-full resize-none rounded border border-zinc-300 bg-transparent px-3 py-1.5 font-mono text-sm outline-none focus:border-zinc-500 dark:border-zinc-700"
+            className="min-h-0 w-full resize-none rounded border border-line-strong bg-transparent px-3 py-1.5 font-mono text-sm outline-none focus:border-zinc-500"
           />
           <div data-testid="compat-result" className="min-h-0 overflow-y-auto">
             {check.isError ? (
@@ -114,7 +114,7 @@ function CompatibilityTab({ cluster, subject, schemaType }: { cluster: string; s
                 </div>
               )
             ) : (
-              <div className="flex h-full items-center justify-center rounded border border-dashed border-zinc-200 text-sm text-zinc-400 dark:border-zinc-800">
+              <div className="flex h-full items-center justify-center rounded border border-dashed border-line text-sm text-zinc-400">
                 {check.isPending ? 'checking…' : 'result appears here'}
               </div>
             )}
@@ -126,7 +126,7 @@ function CompatibilityTab({ cluster, subject, schemaType }: { cluster: string; s
               onClick={() => check.mutate()}
               // enabled: variants — a grayed-out button must not light up
               // on hover as if it were clickable.
-              className="rounded border border-zinc-300 px-2 py-0.5 text-sm text-zinc-600 disabled:opacity-50 enabled:hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:enabled:hover:bg-zinc-800"
+              className="rounded border border-line-strong px-2 py-0.5 text-sm text-zinc-600 disabled:opacity-50 enabled:hover:bg-raised dark:text-zinc-400"
             >
               check compatibility
             </button>
@@ -167,7 +167,7 @@ export function SubjectDetailView({ cluster, subject }: { cluster: string; subje
         </h1>
         <StalenessChip asOf={detail.data?.as_of ?? null} refreshing={detail.isFetching} failed={detail.isError} />
       </div>
-      <div role="tablist" className="flex gap-1 border-b border-zinc-200 dark:border-zinc-800">
+      <div role="tablist" className="flex gap-1 border-b border-line">
         {TABS.map((t) => (
           <button
             key={t}
@@ -176,7 +176,7 @@ export function SubjectDetailView({ cluster, subject }: { cluster: string; subje
             onClick={() => setTab(t)}
             className={`px-3 py-1.5 text-sm ${
               t === tab
-                ? 'border-b-2 border-zinc-900 font-medium dark:border-zinc-100'
+                ? 'border-b-2 border-ink font-medium'
                 : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-300'
             }`}
           >
@@ -233,7 +233,7 @@ export function SubjectDetailView({ cluster, subject }: { cluster: string; subje
                 </div>
               )}
             </dl>
-            <div className="flex items-center gap-3 border-t border-zinc-100 pt-3 text-sm dark:border-zinc-800">
+            <div className="flex items-center gap-3 border-t border-line-faint pt-3 text-sm">
               <label className="flex items-center gap-1.5 text-zinc-500">
                 version
                 <select
@@ -246,7 +246,7 @@ export function SubjectDetailView({ cluster, subject }: { cluster: string; subje
                       search: (prev: Record<string, unknown>) => ({ ...prev, version: Number(e.target.value) }),
                     })
                   }
-                  className="rounded border border-zinc-300 px-1 py-0.5 dark:border-zinc-700 dark:bg-zinc-950"
+                  className="rounded border border-line-strong bg-field px-1 py-0.5"
                 >
                   {detail.data.versions.map((v) => (
                     <option key={v} value={v}>{v}</option>

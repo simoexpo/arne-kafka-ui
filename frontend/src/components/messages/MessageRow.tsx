@@ -63,10 +63,10 @@ export function MessageRow({
     <div
       data-testid="message-row"
       onClick={onToggle}
-      className={`cursor-pointer border-b border-zinc-100 px-2 py-1.5 font-mono text-sm dark:border-zinc-800 ${
+      className={`cursor-pointer border-b border-line-faint px-2 py-1.5 font-mono text-sm ${
         isJumpTarget
           ? 'bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60'
-          : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/70'
+          : 'hover:bg-raised/70'
       }`}
     >
       <div

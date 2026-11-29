@@ -55,7 +55,7 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
           <button
             type="button"
             onClick={() => setResetting(true)}
-            className="ml-auto rounded border border-zinc-300 px-3 py-1 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+            className="ml-auto rounded border border-line-strong px-3 py-1 text-sm hover:bg-raised"
           >
             Reset offsets
           </button>
@@ -148,7 +148,7 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
               aria-label="follow topic"
               value={followedTopic ?? ''}
               onChange={(e) => setSelectedTopic(e.target.value === '' ? null : e.target.value)}
-              className="max-w-[50%] rounded border border-zinc-300 bg-transparent px-2 py-1 font-mono text-sm dark:border-zinc-700"
+              className="max-w-[50%] rounded border border-line-strong bg-transparent px-2 py-1 font-mono text-sm"
             >
               <option value="">all topics</option>
               {topicNames.map((t) => <option key={t} value={t}>{t}</option>)}
@@ -161,7 +161,7 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
       >
         <div className="min-h-0 flex-1 overflow-y-auto">
           <table className="w-full table-fixed break-all text-left font-mono text-sm">
-            <thead className="sticky top-0 bg-white text-xs text-zinc-500 dark:bg-zinc-950">
+            <thead className="sticky top-0 bg-page text-xs text-zinc-500">
               <tr>
                 <th className="py-1">topic</th>
                 <th className="w-20">partition</th>
@@ -176,7 +176,7 @@ export function GroupDetailView({ cluster, group }: { cluster: string; group: st
                 <tr
                   key={`${p.topic}-${p.partition}`}
                   data-testid="partition-row"
-                  className="border-t border-zinc-100 dark:border-zinc-800"
+                  className="border-t border-line-faint"
                 >
                   <td className="py-1">
                     <Link

@@ -49,7 +49,7 @@ export function FilterBar({
             type="button"
             data-testid="cancel-scan"
             onClick={onCancel}
-            className="rounded border border-zinc-300 px-2 py-0.5 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800"
+            className="rounded border border-line-strong px-2 py-0.5 text-zinc-600 hover:bg-raised dark:text-zinc-400"
           >
             Cancel
           </button>

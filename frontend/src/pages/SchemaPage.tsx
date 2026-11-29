@@ -67,7 +67,7 @@ export function SchemaView({ cluster }: { cluster: string }) {
           </thead>
           <tbody>
             {visible.map((s) => (
-              <tr key={s} className="border-t border-zinc-100 dark:border-zinc-800">
+              <tr key={s} className="border-t border-line-faint">
                 <td className="py-1.5">
                   <Link
                     to="/c/$cluster/schemas/$subject"

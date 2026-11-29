@@ -47,7 +47,7 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
           <button
             type="button"
             onClick={() => setPublishing(true)}
-            className="ml-auto rounded border border-zinc-300 px-3 py-1 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+            className="ml-auto rounded border border-line-strong px-3 py-1 text-sm hover:bg-raised"
           >
             Publish
           </button>
@@ -56,7 +56,7 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
       {publishing && (
         <PublishDialog cluster={cluster} topic={topic} onClose={() => setPublishing(false)} />
       )}
-      <div role="tablist" className="flex gap-1 border-b border-zinc-200 dark:border-zinc-800">
+      <div role="tablist" className="flex gap-1 border-b border-line">
         {TABS.map((t) => (
           <button
             key={t}
@@ -65,7 +65,7 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
             onClick={() => setTab(t)}
             className={`px-3 py-1.5 text-sm ${
               t === tab
-                ? 'border-b-2 border-zinc-900 font-medium dark:border-zinc-100'
+                ? 'border-b-2 border-ink font-medium'
                 : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-300'
             }`}
           >
@@ -99,7 +99,7 @@ export function TopicDetailView({ cluster, topic }: { cluster: string; topic: st
                 </thead>
                 <tbody className="font-mono">
                   {detail.data?.partitions.map((p) => (
-                    <tr key={p.id} data-testid="partition-row" className="border-t border-zinc-100 dark:border-zinc-800">
+                    <tr key={p.id} data-testid="partition-row" className="border-t border-line-faint">
                       <td className="py-1">{p.id}</td>
                       <td>{p.leader}</td>
                       <td>{p.replicas.join(', ')}</td>

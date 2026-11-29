@@ -46,7 +46,7 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
           clearTimeout(timeoutRef.current)
           timeoutRef.current = setTimeout(() => setCopied(false), 1500)
         }}
-        className="rounded p-0.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:text-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+        className="rounded p-0.5 text-zinc-400 hover:bg-raised hover:text-zinc-700 dark:text-zinc-500 dark:hover:text-zinc-200"
       >
         {copied ? <CheckIcon /> : <CopyIcon />}
       </button>
@@ -55,7 +55,7 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
         // layout impact, so table columns never shift), surfaced with the
         // same popover colors as FilterHelp/DateTimePicker rather than an
         // invented palette.
-        <span className="absolute left-full top-full z-10 whitespace-nowrap rounded border border-zinc-300 bg-white px-1.5 py-0.5 text-xs text-emerald-600 shadow-lg dark:border-zinc-700 dark:bg-zinc-950 dark:text-emerald-400">
+        <span className="absolute left-full top-full z-10 whitespace-nowrap rounded border border-line-strong bg-page px-1.5 py-0.5 text-xs text-emerald-600 shadow-lg dark:text-emerald-400">
           copied
         </span>
       )}

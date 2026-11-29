@@ -5,7 +5,7 @@ export function Hint({ text }: { text: string }) {
       role="img"
       aria-label={text}
       title={text}
-      className="ml-1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border border-zinc-300 align-middle font-sans text-[10px] font-normal leading-none text-zinc-500 before:content-['?'] dark:border-zinc-700 dark:text-zinc-400"
+      className="ml-1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border border-line-strong align-middle font-sans text-[10px] font-normal leading-none text-zinc-500 before:content-['?'] dark:text-zinc-400"
     />
   )
 }

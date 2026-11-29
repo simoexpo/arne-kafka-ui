@@ -54,7 +54,7 @@ export function Sidebar({ cluster, clusters, active, error, version }: {
     // free below it: chasing each page's own content line from here was
     // tried and reverted (2026-08-17) — headers differ per page, so it
     // always misaligned somewhere.
-    <aside className="flex w-56 flex-col gap-6 border-r border-zinc-200 px-4 pb-4 pt-6 dark:border-zinc-800">
+    <aside className="flex w-56 flex-col gap-6 border-r border-line px-4 pb-4 pt-6">
       <div className="flex items-center gap-2">
         <img src="/logo.svg" alt="Arne logo" className="h-9 w-auto" />
         <div>
@@ -70,8 +70,8 @@ export function Sidebar({ cluster, clusters, active, error, version }: {
             params={{ cluster }}
             className={`rounded px-2 py-1 text-sm capitalize ${
               s === active
-                ? 'bg-zinc-200 font-medium dark:bg-zinc-800'
-                : 'text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900'
+                ? 'bg-selected font-medium'
+                : 'text-zinc-600 hover:bg-surface dark:text-zinc-400'
             }`}
           >
             {s}
@@ -99,7 +99,7 @@ export function Sidebar({ cluster, clusters, active, error, version }: {
                 key={c.name}
                 to={SECTION_PATHS[active]}
                 params={{ cluster: c.name }}
-                className="flex items-center gap-2 rounded px-1 py-0.5 text-sm text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900"
+                className="flex items-center gap-2 rounded px-1 py-0.5 text-sm text-zinc-600 hover:bg-surface dark:text-zinc-400"
               >
                 <HealthDot status={c.status} error={c.error} asOf={c.as_of} />
                 {c.name}
@@ -220,7 +220,7 @@ export function ThemeToggle() {
     <button
       aria-label="toggle theme"
       data-mode={dark ? 'dark' : 'light'}
-      className="flex items-center gap-1 rounded-full border border-zinc-300 p-1 dark:border-zinc-700"
+      className="flex items-center gap-1 rounded-full border border-line-strong p-1"
       onClick={() => {
         const el = document.documentElement
         const isDark = el.classList.toggle('dark')
@@ -245,7 +245,7 @@ export function AppShell() {
   const { pathname } = useLocation()
   const active = sectionFromPathname(pathname, cluster)
   return (
-    <div className="flex h-dvh bg-white text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
+    <div className="flex h-dvh bg-page text-zinc-900 dark:text-zinc-100">
       {cluster && (
         <Sidebar cluster={cluster} clusters={data?.clusters ?? []} active={active} error={error} version={data?.version} />
       )}

@@ -91,7 +91,7 @@ export function PlayPauseToggle({
       aria-label={ariaLabel}
       aria-pressed={paused}
       onClick={onClick}
-      className="flex items-center gap-1 rounded-full border border-zinc-300 p-1 text-xs dark:border-zinc-700"
+      className="flex items-center gap-1 rounded-full border border-line-strong p-1 text-xs"
     >
       <span className={`rounded-full p-1 ${!paused ? 'bg-emerald-100 dark:bg-emerald-500/20' : ''}`}>
         <PlayIcon active={!paused} />

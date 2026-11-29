@@ -102,7 +102,7 @@ function GroupBlock({ cluster, groups }: { cluster: string; groups: GroupSummary
   return (
     <tbody ref={block}>
       {groups.map((g) => (
-        <tr key={g.group_id} data-testid="group-row" className="border-t border-zinc-100 dark:border-zinc-800">
+        <tr key={g.group_id} data-testid="group-row" className="border-t border-line-faint">
           <td className="py-1.5">
             <Link
               to="/c/$cluster/consumers/$group"
@@ -140,7 +140,7 @@ function Reading({ what }: { what: string }) {
     <span
       role="status"
       aria-label={`reading ${what}`}
-      className="inline-block h-3 w-10 animate-pulse rounded bg-zinc-200 align-middle dark:bg-zinc-800"
+      className="inline-block h-3 w-10 animate-pulse rounded bg-selected align-middle"
     />
   )
 }

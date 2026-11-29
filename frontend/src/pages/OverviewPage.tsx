@@ -67,7 +67,7 @@ export function OverviewView({ cluster }: { cluster: string }) {
                 <span className="text-zinc-500">bootstrap</span> {overview.data.bootstrap}
                 <CopyButton text={overview.data.bootstrap} label={overview.data.bootstrap} />
               </p>
-              <hr className="my-2 border-zinc-200 dark:border-zinc-800" />
+              <hr className="my-2 border-line" />
               <div className="mb-1 text-xs text-zinc-500">nodes</div>
             </>
           )}
@@ -91,7 +91,7 @@ export function OverviewView({ cluster }: { cluster: string }) {
           </thead>
           <tbody>
             {overview.data?.top_topics.map((t) => (
-              <tr key={t.name} data-testid="top-topic" className="border-t border-zinc-100 dark:border-zinc-800">
+              <tr key={t.name} data-testid="top-topic" className="border-t border-line-faint">
                 <td className="py-1 font-mono">{t.name}</td>
                 <td>{t.partitions}</td>
               </tr>

@@ -16,7 +16,7 @@ export function CliFlavourToggle() {
       data-testid="cli-flavour-toggle"
       aria-label="toggle the .sh suffix of kafka-cli tools"
       data-mode={flavour}
-      className="flex items-center gap-1 rounded-full border border-zinc-300 p-1 text-xs dark:border-zinc-700"
+      className="flex items-center gap-1 rounded-full border border-line-strong p-1 text-xs"
       onClick={() => setCliFlavour(flavour === 'bare' ? 'sh' : 'bare')}
     >
       <span title="package or Confluent install" className={half(flavour === 'bare')}>kafka-*</span>

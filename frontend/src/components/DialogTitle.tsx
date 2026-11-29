@@ -10,7 +10,7 @@ export function DialogTitle({ children, onClose }: { children: ReactNode; onClos
         type="button"
         aria-label="close"
         onClick={onClose}
-        className="-mr-1.5 -mt-1.5 ml-auto flex h-7 w-7 items-center justify-center rounded text-lg text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:text-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-zinc-300"
+        className="-mr-1.5 -mt-1.5 ml-auto flex h-7 w-7 items-center justify-center rounded text-lg text-zinc-400 hover:bg-raised hover:text-zinc-700 dark:text-zinc-500 dark:hover:text-zinc-300"
       >
         ×
       </button>

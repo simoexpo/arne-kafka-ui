@@ -220,7 +220,7 @@ function TimeColumn({ label, testidPrefix, count, selected, onSelect, open }: {
         aria-label={`${label} column`}
         // Scrollable, just no visible scrollbar chrome — still
         // wheel/drag/click-scrollable, with the selection auto-centered.
-        className="h-[120px] w-10 overflow-y-auto rounded border border-zinc-200 [scrollbar-width:none] dark:border-zinc-800 [&::-webkit-scrollbar]:hidden"
+        className="h-[120px] w-10 overflow-y-auto rounded border border-line [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {[0, 1, 2].map((block) => (
           <div key={block}>
@@ -244,7 +244,7 @@ function TimeColumn({ label, testidPrefix, count, selected, onSelect, open }: {
                   className={
                     isSelected
                       ? 'flex h-6 w-full items-center justify-center bg-sky-500 font-medium text-white'
-                      : 'flex h-6 w-full items-center justify-center hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                      : 'flex h-6 w-full items-center justify-center hover:bg-raised'
                   }
                 >
                   {pad2(n)}
@@ -474,7 +474,7 @@ export function DateTimePicker({
         onKeyDown={(e) => {
           if (e.key === 'Enter') onTextEnter?.()
         }}
-        className="w-44 rounded border border-zinc-300 bg-transparent px-1.5 py-0.5 pr-6 dark:border-zinc-700 dark:bg-zinc-950"
+        className="w-44 rounded border border-line-strong bg-field px-1.5 py-0.5 pr-6"
       />
       <button
         type="button"
@@ -482,19 +482,19 @@ export function DateTimePicker({
         aria-label={`${ariaLabel} (${modeLabel})`}
         aria-expanded={open}
         onClick={() => (open ? setOpen(false) : openPopover())}
-        className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center justify-center rounded p-0.5 text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+        className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center justify-center rounded p-0.5 text-zinc-500 hover:bg-raised dark:text-zinc-400"
       >
         <CalendarIcon />
       </button>
       {open && (
         <div
           data-testid="datetime-picker-popover"
-          className="absolute z-20 mt-1 w-80 rounded-lg border border-zinc-200 bg-white p-2 text-xs shadow-lg dark:border-zinc-800 dark:bg-zinc-950"
+          className="absolute z-20 mt-1 w-80 rounded-lg border border-line bg-page p-2 text-xs shadow-lg"
         >
           <div className="mb-1 flex justify-end">
             <span
               data-testid="datetime-picker-zone-label"
-              className="rounded bg-zinc-100 px-1 py-0.5 text-xs font-medium uppercase tracking-wide text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400"
+              className="rounded bg-raised px-1 py-0.5 text-xs font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400"
             >
               {zoneBadgeLabel}
             </span>
@@ -506,7 +506,7 @@ export function DateTimePicker({
                   type="button"
                   aria-label="previous month"
                   onClick={goPrevMonth}
-                  className="rounded px-1.5 py-0.5 text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                  className="rounded px-1.5 py-0.5 text-zinc-500 hover:bg-raised dark:text-zinc-400"
                 >
                   ‹
                 </button>
@@ -515,7 +515,7 @@ export function DateTimePicker({
                   type="button"
                   aria-label="next month"
                   onClick={goNextMonth}
-                  className="rounded px-1.5 py-0.5 text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                  className="rounded px-1.5 py-0.5 text-zinc-500 hover:bg-raised dark:text-zinc-400"
                 >
                   ›
                 </button>
@@ -540,8 +540,8 @@ export function DateTimePicker({
                         selected
                           ? 'rounded bg-sky-500 py-0.5 font-medium text-white'
                           : isToday(day)
-                            ? 'rounded py-0.5 font-medium text-sky-600 hover:bg-zinc-100 dark:text-sky-400 dark:hover:bg-zinc-800'
-                            : 'rounded py-0.5 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                            ? 'rounded py-0.5 font-medium text-sky-600 hover:bg-raised dark:text-sky-400'
+                            : 'rounded py-0.5 hover:bg-raised'
                       }
                     >
                       {day}
@@ -565,7 +565,7 @@ export function DateTimePicker({
               value={text}
               onChange={(e) => handleInternalTextChange(e.target.value)}
               aria-invalid={!textValid}
-              className="w-full rounded border border-zinc-300 px-1.5 py-1 text-center dark:border-zinc-700 dark:bg-zinc-950"
+              className="w-full rounded border border-line-strong bg-field px-1.5 py-1 text-center"
             />
             {!textValid && (
               <p data-testid="datetime-picker-invalid-hint" className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
@@ -579,7 +579,7 @@ export function DateTimePicker({
               data-testid="datetime-picker-close"
               aria-label="cancel date picker"
               onClick={() => setOpen(false)}
-              className="rounded border border-zinc-300 px-2 py-0.5 dark:border-zinc-700"
+              className="rounded border border-line-strong px-2 py-0.5"
             >
               cancel
             </button>
@@ -589,7 +589,7 @@ export function DateTimePicker({
               aria-label="apply picked date"
               disabled={!textValid}
               onClick={apply}
-              className="rounded border border-zinc-300 px-2 py-0.5 disabled:opacity-40 dark:border-zinc-700"
+              className="rounded border border-line-strong px-2 py-0.5 disabled:opacity-40"
             >
               apply
             </button>

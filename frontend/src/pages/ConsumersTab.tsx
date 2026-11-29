@@ -103,7 +103,7 @@ function GroupRow({ cluster, group }: { cluster: string; group: TopicGroupLag })
   const [open, setOpen] = useState(false)
   return (
     <details
-      className="rounded border border-zinc-100 p-2 dark:border-zinc-800"
+      className="rounded border border-line-faint p-2"
       open={open}
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
@@ -150,7 +150,7 @@ function GroupRow({ cluster, group }: { cluster: string; group: TopicGroupLag })
           </thead>
           <tbody>
             {group.partitions.map((p) => (
-              <tr key={p.partition} className="border-t border-zinc-100 dark:border-zinc-800">
+              <tr key={p.partition} className="border-t border-line-faint">
                 <td className="py-1">{p.partition}</td>
                 <td>{p.committed_offset}</td>
                 <td>{p.end_offset}</td>

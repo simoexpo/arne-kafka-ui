@@ -19,14 +19,14 @@ function tierOf(asOf: number | null, now: number, refreshing: boolean, failed: b
 }
 
 const TIER_CLASSES: Record<Tier, string> = {
-  fresh: 'border-zinc-300 text-zinc-500 dark:border-zinc-700 dark:text-zinc-400',
+  fresh: 'border-line-strong text-zinc-500 dark:text-zinc-400',
   aging: 'border-amber-400 text-amber-600 dark:border-amber-600 dark:text-amber-400',
   stale: 'border-red-400 text-red-600 dark:border-red-600 dark:text-red-400',
   // A cached-then-revalidate flash (stale chip renders instantly from cache,
   // then flips to fresh the instant the refetch lands) is honest but reads
   // as alarming. While a refetch for this data is in flight, suppress tier
   // styling and show the true age in the neutral zinc style instead.
-  refreshing: 'border-zinc-300 text-zinc-500 dark:border-zinc-700 dark:text-zinc-400',
+  refreshing: 'border-line-strong text-zinc-500 dark:text-zinc-400',
   failed: 'border-red-400 text-red-600 dark:border-red-600 dark:text-red-400',
 }
 

@@ -9,6 +9,15 @@ import { Switch } from './Switch'
 // they'd keep agreeing. This is a consistency guarantee only; no visual
 // change is intended for either call site.
 describe('Switch', () => {
+  it('keeps its thumb white in both themes, never the colour of the page', () => {
+    render(<Switch label="show internal" checked={false} onChange={() => {}} />)
+
+    const thumb = screen.getByTestId('switch-thumb')
+
+    expect(thumb.className).toMatch(/\bbg-white\b/)
+    expect(thumb.className).not.toMatch(/\bdark:|\bbg-page\b/)
+  })
+
   it('renders the visible label text', () => {
     render(<Switch checked={false} label="show internal" onChange={vi.fn()} />)
     expect(screen.getByText('show internal')).toBeInTheDocument()

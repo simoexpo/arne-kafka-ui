@@ -1,3 +1,42 @@
 @import 'tailwindcss';
 
 @custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --page: var(--color-white);
+  --field: var(--color-white);
+  --code: var(--color-zinc-100);
+  --surface: var(--color-zinc-100);
+  --raised: var(--color-zinc-100);
+  --selected: var(--color-zinc-200);
+  --line-faint: var(--color-zinc-100);
+  --line: var(--color-zinc-200);
+  --line-strong: var(--color-zinc-300);
+  --ink: var(--color-zinc-900);
+}
+
+.dark {
+  --page: var(--color-zinc-900);
+  --field: var(--color-zinc-900);
+  --code: var(--color-zinc-900);
+  --surface: var(--color-zinc-800);
+  --raised: var(--color-zinc-700);
+  --selected: var(--color-zinc-700);
+  --line-faint: var(--color-zinc-700);
+  --line: var(--color-zinc-700);
+  --line-strong: var(--color-zinc-600);
+  --ink: var(--color-zinc-100);
+}
+
+@theme inline {
+  --color-page: var(--page);
+  --color-field: var(--field);
+  --color-code: var(--code);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-selected: var(--selected);
+  --color-line-faint: var(--line-faint);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-ink: var(--ink);
+}

@@ -10,7 +10,7 @@ export function AccessOps({ on, operations }: { on: AccessResource; operations: 
         <li key={op} title={describeOp(op, on)} data-mutating={isMutatingOp(op) ? 'true' : 'false'}
           className={isMutatingOp(op)
             ? 'rounded bg-amber-100 px-1.5 py-0.5 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200'
-            : 'rounded bg-zinc-100 px-1.5 py-0.5 dark:bg-zinc-800'}>
+            : 'rounded bg-raised px-1.5 py-0.5'}>
           {op}
         </li>
       ))}

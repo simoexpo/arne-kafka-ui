@@ -31,14 +31,14 @@ export function FilterHelp() {
         aria-label="filter syntax help"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        className="flex h-6 w-6 items-center justify-center rounded-full border border-zinc-300 text-xs text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800"
+        className="flex h-6 w-6 items-center justify-center rounded-full border border-line-strong text-xs text-zinc-500 hover:bg-raised dark:text-zinc-400"
       >
         ?
       </button>
       {open && (
         <div
           data-testid="filter-help-popover"
-          className="absolute right-0 top-8 z-10 w-[28rem] rounded border border-zinc-300 bg-white p-3 text-xs shadow-lg dark:border-zinc-700 dark:bg-zinc-950"
+          className="absolute right-0 top-8 z-10 w-[28rem] rounded border border-line-strong bg-page p-3 text-xs shadow-lg"
         >
           <h3 className="mb-2 text-sm font-medium text-zinc-500 dark:text-zinc-400">Filter syntax</h3>
           <dl className="space-y-1.5">

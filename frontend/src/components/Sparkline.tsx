@@ -46,7 +46,7 @@ export function Sparkline({
       viewBox={`0 0 ${w} ${h}`}
       className="h-12 w-60 rounded"
     >
-      <rect x={gutter} y="0" width={w - gutter} height={h} rx="4" className="fill-zinc-100 dark:fill-zinc-800" />
+      <rect x={gutter} y="0" width={w - gutter} height={h} rx="4" className="fill-raised" />
       {/* A zero peak has nothing to scale — the bottom label says it all. */}
       {Math.max(...ys) > 0 && (
         <text x={gutter - 5} y={pad + 7} textAnchor="end" className="fill-zinc-500 text-[9px]">
