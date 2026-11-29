@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isIncompleteFieldExpression, parseFilterQuery, refinesFilter } from './filterQuery'
+import { isAwaitingFilterValue, isIncompleteFieldExpression, parseFilterQuery, refinesFilter } from './filterQuery'
 import type { MessageOut } from '../api/types'
 
 const mk = (partition: number, offset: number, ts: number, text = `v${offset}`): MessageOut => ({
@@ -130,6 +130,21 @@ describe('parseFilterQuery', () => {
     expect(isIncompleteFieldExpression('value."a.b":x')).toBe(false)
     expect(isIncompleteFieldExpression('val')).toBe(false)
     expect(isIncompleteFieldExpression('banana')).toBe(false)
+  })
+  it('isAwaitingFilterValue flags an operator with nothing after it', () => {
+    for (const text of ['key:', 'key=', 'key!=', 'key>', 'key<=', 'value:', 'value=', 'value!=', 'value<', 'VALUE.a[].b=', 'value.a:', 'value.a!=', 'value.a>=']) {
+      expect(isAwaitingFilterValue(text), text).toBe(true)
+    }
+  })
+  it('isAwaitingFilterValue flags a half-typed != and a value of only spaces', () => {
+    for (const text of ['key!', 'KEY!', 'value!', 'key: ', 'value.a=  ']) {
+      expect(isAwaitingFilterValue(text), text).toBe(true)
+    }
+  })
+  it('isAwaitingFilterValue lets through a typed value, plain text and quoted text', () => {
+    for (const text of ['', 'key:a', 'key: a', 'value.a=1', 'value.a>=1', 'banana', 'a=', '""', '"key:"', '"key!"', 'monkey!', 'value.a']) {
+      expect(isAwaitingFilterValue(text), text).toBe(false)
+    }
   })
   it('numeric comparisons parse on all three targets, two-char operators first', () => {
     expect(parseFilterQuery('key>5').api).toEqual({ filter: 'key_cmp', q: '5', op: 'gt' })

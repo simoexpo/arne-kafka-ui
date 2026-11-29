@@ -774,6 +774,22 @@ describe('Timeline filter box', () => {
     expect((input as HTMLInputElement).value).toBe('value.status')
   })
 
+  it('proposes a field carried only by a late row of a long list, on the first keystroke', async () => {
+    render(<Timeline cluster="prod" topic="orders" />)
+    const json = (text: string) => ({ value: { encoding: 'json' as const, text, schema_id: null, error: null } })
+    await act(async () => {
+      for (let offset = 1000; offset > 1; offset--) FakeEventSource.instances[0].emit('match', mk(offset, json('{"common":1}')))
+      FakeEventSource.instances[0].emit('match', mk(1, json('{"late":1}')))
+    })
+    await emit(0, 'page_end', { cursor: null, exhausted: true })
+    await settle()
+
+    fireEvent.focus(screen.getByLabelText('filter messages'))
+    typeFilter('lat')
+
+    expect(screen.getAllByTestId('filter-proposal').map((el) => el.textContent)).toEqual(['value.late'])
+  })
+
   it('holds the filter while composing — open dropdown or operatorless field path never applies', async () => {
     render(<Timeline cluster="prod" topic="orders" />)
     await emit(0, 'match', mk(1, { value: { encoding: 'json', text: '{"status":"open"}', schema_id: null, error: null } }))
@@ -794,6 +810,45 @@ describe('Timeline filter box', () => {
     await settle(600)
     expect(FakeEventSource.instances.length).toBe(before + 1)
     expect(FakeEventSource.instances.at(-1)!.url).toContain('filter=json_contains')
+  })
+
+  it('holds the filter while the operator has no value yet, then narrows the loaded rows', async () => {
+    render(<Timeline cluster="prod" topic="orders" />)
+    const json = (text: string) => ({ value: { encoding: 'json' as const, text, schema_id: null, error: null } })
+    await emit(0, 'match', mk(1, json('{"status":"open"}')))
+    await emit(0, 'match', mk(2, json('{"status":"closed"}')))
+    await emit(0, 'page_end', { cursor: null, exhausted: true })
+    const before = FakeEventSource.instances.length
+
+    fireEvent.focus(screen.getByLabelText('filter messages'))
+    typeFilter('value.status=')
+    await settle(600)
+    expect(screen.getAllByTestId('message-row')).toHaveLength(2)
+    expect(FakeEventSource.instances.length).toBe(before)
+
+    typeFilter('value.status=open')
+    await settle(600)
+    expect(screen.getAllByTestId('message-row')).toHaveLength(1)
+    expect(FakeEventSource.instances.length).toBe(before)
+  })
+
+  it('deleting the value back to the operator keeps the previous filter applied', async () => {
+    render(<Timeline cluster="prod" topic="orders" />)
+    const keyed = (offset: number, key: string) => mk(offset, { key: { encoding: 'utf8', text: key, schema_id: null, error: null } })
+    await emit(0, 'match', keyed(2, 'foo'))
+    await emit(0, 'match', keyed(1, 'bar'))
+    await emit(0, 'page_end', { cursor: null, exhausted: true })
+    fireEvent.focus(screen.getByLabelText('filter messages'))
+    typeFilter('key:foo')
+    await settle(600)
+    const before = FakeEventSource.instances.length
+
+    typeFilter('key:')
+    await settle(600)
+
+    expect(screen.getAllByTestId('message-row')).toHaveLength(1)
+    expect(screen.getByText('p0·2')).toBeInTheDocument()
+    expect(FakeEventSource.instances.length).toBe(before)
   })
 
   it('Escape releases the hold and the bare text applies', async () => {
@@ -979,6 +1034,25 @@ describe('Timeline filter box: a window loaded unfiltered is narrowed in place',
     await settle()
     await act(async () => {
       tail.handlers().onMessage(keyed(11, 'foo'))
+    })
+
+    expect(screen.getByText('p0·11')).toBeInTheDocument()
+  })
+
+  it('a filter change that re-reads the list closes the open inspection, so live rows flow again', async () => {
+    const tail = mockTail()
+    await mountWithRows([keyed(1, 'foo')], { cursor: null, exhausted: true })
+    typeFilter('key:foo')
+    await settle()
+    fireEvent.click(screen.getByTestId('message-row'))
+    const before = FakeEventSource.instances.length
+
+    typeFilter('key:bar')
+    await settle()
+    expect(FakeEventSource.instances.length).toBe(before + 1)
+    await emit(before, 'page_end', { cursor: null, exhausted: true })
+    await act(async () => {
+      tail.handlers().onMessage(keyed(11, 'bar'))
     })
 
     expect(screen.getByText('p0·11')).toBeInTheDocument()

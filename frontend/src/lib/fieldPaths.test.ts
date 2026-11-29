@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { MessageOut } from '../api/types'
-import { extractFieldPaths, rememberFieldPaths } from './fieldPaths'
+import { createFieldPathMemory, extractFieldPaths, rememberFieldPaths } from './fieldPaths'
 
 const row = (text: string, encoding: 'json' | 'utf8' | 'decode_error' = 'json'): MessageOut => ({
   partition: 0, offset: 0, timestamp_ms: 1, key: null, headers: [],
@@ -35,28 +35,120 @@ describe('extractFieldPaths', () => {
     expect(extractFieldPaths([row('{"a\\"b":1,"ok":2}')])).toEqual(['ok'])
   })
 
-  it('caps depth and row sample', () => {
+  it('stops descending at the depth cap', () => {
     const deep = row('{"a":{"b":{"c":{"d":{"e":{"f":{"g":1}}}}}}}')
-    expect(extractFieldPaths([deep], 200, 3)).toEqual([])
-    const rows = [row('{"a":1}'), row('{"b":1}')]
-    expect(extractFieldPaths(rows, 1)).toEqual(['a'])
+    expect(extractFieldPaths([deep], 3)).toEqual([])
   })
 })
 
 describe('rememberFieldPaths', () => {
-  it('adds newly seen paths to the known ones, sorted and without duplicates', () => {
+  it('keeps the paths oldest first, and a path seen again becomes the newest', () => {
     const known = ['status', 'user.name']
 
     const remembered = rememberFieldPaths(known, ['amount', 'status'])
 
-    expect(remembered).toEqual(['amount', 'status', 'user.name'])
+    expect(remembered).toEqual(['user.name', 'amount', 'status'])
   })
 
-  it('stops taking new paths once the cap is reached', () => {
+  it('drops the oldest paths once the cap is reached', () => {
     const known = ['a', 'b']
 
     const remembered = rememberFieldPaths(known, ['c', 'd'], 3)
 
-    expect(remembered).toEqual(['a', 'b', 'c'])
+    expect(remembered).toEqual(['b', 'c', 'd'])
+  })
+
+  it('a path seen again is not the one dropped at the cap', () => {
+    const known = ['a', 'b']
+
+    const remembered = rememberFieldPaths(known, ['a', 'c'], 2)
+
+    expect(remembered).toEqual(['a', 'c'])
+  })
+
+  it('remembers at most 1000 paths unless told otherwise', () => {
+    const seenNow = Array.from({ length: 1001 }, (_, i) => `f${i}`)
+
+    const remembered = rememberFieldPaths([], seenNow)
+
+    expect(remembered).toHaveLength(1000)
+    expect(remembered[0]).toBe('f1')
+  })
+})
+
+describe('createFieldPathMemory', () => {
+  it('returns the remembered paths sorted A to Z', () => {
+    const memory = createFieldPathMemory()
+
+    memory.readNextBatch([row('{"b":1}'), row('{"a":1}')])
+
+    expect(memory.sortedPaths()).toEqual(['a', 'b'])
+  })
+
+  it('reads a long list 200 rows at a time and says when rows are left', () => {
+    const memory = createFieldPathMemory()
+    const manyRows = Array.from({ length: 200 }, () => row('{"common":1}'))
+    const longList = [...manyRows, row('{"late":1}')]
+
+    const rowsLeftAfterFirstBatch = memory.readNextBatch(longList)
+    const pathsAfterFirstBatch = memory.sortedPaths()
+    const rowsLeftAfterSecondBatch = memory.readNextBatch(longList)
+
+    expect(rowsLeftAfterFirstBatch).toBe(true)
+    expect(pathsAfterFirstBatch).toEqual(['common'])
+    expect(rowsLeftAfterSecondBatch).toBe(false)
+    expect(memory.sortedPaths()).toEqual(['common', 'late'])
+  })
+
+  it('keeps the same paths array when no new row was read', () => {
+    const memory = createFieldPathMemory()
+    const list = [row('{"a":1}')]
+    memory.readNextBatch(list)
+    const pathsBefore = memory.sortedPaths()
+
+    memory.readNextBatch(list)
+
+    expect(memory.sortedPaths()).toBe(pathsBefore)
+  })
+
+  it('keeps the same paths array when new rows bring no new field', () => {
+    const memory = createFieldPathMemory()
+    memory.readNextBatch([row('{"a":1}')])
+    const pathsBefore = memory.sortedPaths()
+
+    memory.readNextBatch([row('{"a":2}')])
+
+    expect(memory.sortedPaths()).toBe(pathsBefore)
+  })
+
+  it('keeps the paths of rows that are no longer loaded', () => {
+    const memory = createFieldPathMemory()
+    memory.readNextBatch([row('{"a":1}')])
+
+    memory.readNextBatch([])
+
+    expect(memory.sortedPaths()).toEqual(['a'])
+  })
+
+  it('a field carried by a newly loaded row is renewed, so the cap drops another one', () => {
+    const memory = createFieldPathMemory(2)
+    memory.readNextBatch([row('{"a":1}')])
+    memory.readNextBatch([row('{"b":1}')])
+    memory.readNextBatch([row('{"a":1}')])
+
+    memory.readNextBatch([row('{"c":1}')])
+
+    expect(memory.sortedPaths()).toEqual(['a', 'c'])
+  })
+
+  it('a field of a row that stays loaded is never the one dropped at the cap', () => {
+    const memory = createFieldPathMemory(2)
+    const staying = row('{"a":1}')
+    memory.readNextBatch([staying])
+    memory.readNextBatch([row('{"b":1}'), staying])
+
+    memory.readNextBatch([row('{"c":1}'), staying])
+
+    expect(memory.sortedPaths()).toEqual(['a', 'c'])
   })
 })

@@ -5,8 +5,8 @@ import { MessageList } from '../../components/messages/MessageList'
 import type { MessageListHandle } from '../../components/messages/MessageList'
 import { Panel } from '../../components/Panel'
 import { describeError } from '../../api/errors'
-import { extractFieldPaths, rememberFieldPaths } from '../../lib/fieldPaths'
-import { isIncompleteFieldExpression, parseFilterQuery, refinesFilter, type FilterQueryApi } from '../../lib/filterQuery'
+import { createFieldPathMemory } from '../../lib/fieldPaths'
+import { isAwaitingFilterValue, isIncompleteFieldExpression, parseFilterQuery, refinesFilter, type FilterQueryApi } from '../../lib/filterQuery'
 import { proposalsAreOptional, proposalsFor } from '../../lib/filterProposals'
 import { formatWindowRange } from '../../lib/format'
 import { decodeCursor } from '../../lib/timelineCursor'
@@ -315,42 +315,21 @@ export function Timeline({
   const bottomTrimmedSinceRef = useRef(false)
   const topTrimmedSinceRef = useRef(false)
 
-  // Called after every store mutation (a page commit or a live insert) with
-  // that mutation's OWN outcome (never a cumulative total — see
-  // InsertOutcome). A top trim detaches the UI right away: "attached" means
-  // the window includes the tail, and a top trim just made that false. Both
-  // trim kinds also update the "since a fresh page landed" tracking used to
-  // override a stale exhausted flag (see the refs' own comment above).
-  // Fix: expansion state survives virtualization, owned by identity — a row
-  // trimmed OFF the window entirely (not merely scrolled out of the
-  // virtualizer's rendered range) is gone from `rows()` for good, so its key
-  // must be dropped from `expandedKeysRef` too: left in place, it would
-  // count against `inspecting` forever with nothing able to ever close it
-  // (the row's own `onToggle` can no longer fire — it doesn't exist).
-  // `InsertOutcome` only reports trim COUNTS, never row identities, so the
-  // store's own current `rows()` is the simplest source of truth for "is
-  // this key still here". Pruning to empty while pinned at top follows the
-  // exact same resume rule as the last inspection closing by an explicit
-  // click (`handleToggleExpand` below) — mirrors auto-pause via
-  // pauseMachine's 'lastInspectionClosed'. `noteOutcome` calls itself
-  // (rather than going through the memoized `flushBuffer`) to sidestep a
-  // real circular dependency: `flushBuffer` already depends on
-  // `noteOutcome`, so `noteOutcome` depending on `flushBuffer` in turn would
-  // make neither declarable before the other. A self-call is safe here — by
-  // the time this body actually RUNS (never at the `useCallback` line
-  // itself), `noteOutcome` is already fully bound in this render's closure.
+  // A row trimmed off the window can never be closed by a click again: its
+  // inspection left open would pause live forever.
   const closeInspectionsOfMissingRows = useCallback(() => {
     const inspected = expandedKeysRef.current
-    if (inspected.size === 0) return false
+    if (inspected.size === 0) return { lastInspectionClosedAtTop: false }
     const loadedKeys = new Set(storeRef.current.rows().map((r) => rowKey(r.partition, r.offset)))
     for (const key of inspected) {
       if (!loadedKeys.has(key)) inspected.delete(key)
     }
     inspectingRef.current = inspected.size > 0
-    const lastInspectionClosedAtTop = inspected.size === 0 && pinnedTopRef.current
-    return lastInspectionClosedAtTop
+    return { lastInspectionClosedAtTop: inspected.size === 0 && pinnedTopRef.current }
   }, [])
 
+  // The outcome is one mutation's own, never a cumulative total (see
+  // InsertOutcome). A top trim means the window no longer includes the tail.
   const noteOutcome = useCallback(
     (outcome: InsertOutcome) => {
       if (outcome.trimmedTop > 0) {
@@ -360,12 +339,14 @@ export function Timeline({
       if (outcome.trimmedBottom > 0) bottomTrimmedSinceRef.current = true
 
       const trimmed = outcome.trimmedTop > 0 || outcome.trimmedBottom > 0
-      if (trimmed && closeInspectionsOfMissingRows()) {
+      if (trimmed && closeInspectionsOfMissingRows().lastInspectionClosedAtTop) {
         const decision = nextPause(
           { pauseReason: pauseReasonRef.current, attached: attachedRef.current, inspecting: false },
           'lastInspectionClosed',
         )
         if (decision.flush) {
+          // Not flushBuffer: it depends on noteOutcome, so neither could be
+          // declared before the other.
           const drained = liveBufferRef.current.drain()
           if (drained.length > 0) noteOutcome(storeRef.current.insertLive(drained))
         }
@@ -726,7 +707,7 @@ export function Timeline({
       setJumpTarget(null)
       storeRef.current.retain(predicate)
       liveBufferRef.current.retain(predicate)
-      if (closeInspectionsOfMissingRows()) resumeLiveAfterLastInspection()
+      if (closeInspectionsOfMissingRows().lastInspectionClosedAtTop) resumeLiveAfterLastInspection()
       const pageStillFull = storeRef.current.rows().length >= PAGE_LIMIT
       if (pageStillFull || !scanBelowLoadedWindow()) {
         setGestureRunning(false)
@@ -763,39 +744,21 @@ export function Timeline({
   )
 
   const [filterText, setFilterText] = useState('')
-  // The filter text the loaded window was actually built with — starts at ''
-  // because the mount effect below loads the initial page unfiltered. The
-  // debounce only ever arms for text that DIFFERS from it, which is what
-  // keeps a mount from re-loading the window it just loaded.
-  //
-  // Owner-reported regression (2026-08-16): this used to be an
-  // `isFirstFilterEffectRef` "skip the very first run" flag, which the app's
-  // own <StrictMode> (main.tsx) defeats — StrictMode mounts every component
-  // twice (setup, cleanup, setup) and the first setup spends the flag, so the
-  // second one armed a 500ms debounce for the initial empty text and
-  // re-applied it. A jump issued inside that window was silently undone by
-  // the back/latest reload landing on top of it. Comparing against the
-  // applied text instead is idempotent: re-running this effect any number of
-  // times for the same text does nothing at all.
+  // Compared against, not a "skip the first run" flag: StrictMode runs the
+  // effect twice on mount and would spend such a flag, re-loading the window.
   const appliedFilterRef = useRef('')
-  // The debounce timer's own id, so a jump landing mid-debounce can
-  // cancel it directly (see handleJump) — this effect's own cleanup only
-  // fires on the NEXT [filterText] change or unmount, neither of which a
-  // jump causes. Without this, a filter typed just before a jump could still
-  // fire ~500ms after the keystroke, well after the jump's own page landed,
-  // and `resetWindow(null)` from that stale `applyFilter` would clobber the
-  // jump's freshly loaded window and highlight — the later-clicked jump
-  // undone by the earlier-typed filter, inverting intent order.
+  // A jump cancels the pending debounce through this id: the effect's own
+  // cleanup does not run on a jump, and the stale filter would undo it.
   const filterDebounceIdRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // Hold while composing (spec, owner ruling 2026-08-17): the start of a
-  // key/value expression with its dropdown open, or a `value.` path still
-  // missing its operator, is half-typed text. Applying it would filter the
-  // window by it. Plain text is never held (owner ruling 2026-11-20): it is
-  // a search in its own right and its field suggestions are only on offer.
   const [proposalsOpen, setProposalsOpen] = useState(false)
   useEffect(() => {
     if (filterText === appliedFilterRef.current) return
-    const composing = (proposalsOpen && !proposalsAreOptional(filterText)) || isIncompleteFieldExpression(filterText)
+    // Plain text is never held (owner ruling 2026-11-20): it is a search in
+    // its own right and its field suggestions are only on offer.
+    const composing =
+      (proposalsOpen && !proposalsAreOptional(filterText)) ||
+      isIncompleteFieldExpression(filterText) ||
+      isAwaitingFilterValue(filterText)
     if (composing) return
     const id = setTimeout(() => {
       filterDebounceIdRef.current = null
@@ -945,27 +908,25 @@ export function Timeline({
   // just hasn't matched anything yet) skips the merge entirely.
   const rows = pageRowsRef.current.length > 0 ? storeRef.current.previewWithOverlay(pageRowsRef.current) : storeRef.current.rows()
 
-  // Field-path extraction runs lazily on the first proposal computation (a
-  // keystroke in the filter box), never on row churn itself, and is cached
-  // until the store's rows identity changes. Deliberately the COMMITTED
-  // store rows, not the display `rows` above: `previewWithOverlay` mints a
-  // fresh array every render, which would re-run extraction per keystroke
-  // exactly while a scan is accumulating matches.
   // Field paths belong to the topic, not to the rows on screen: a search that
   // empties the window must not take away the fields it was typed to find.
-  const knownFieldPathsRef = useRef<{ extractedFrom: readonly MessageOut[] | null; paths: string[] }>({
-    extractedFrom: null,
-    paths: [],
-  })
-  const filterProposals = useCallback((text: string) => {
-    const committed = storeRef.current.rows()
-    const known = knownFieldPathsRef.current
-    if (known.extractedFrom !== committed) {
-      const paths = rememberFieldPaths(known.paths, extractFieldPaths(committed))
-      knownFieldPathsRef.current = { extractedFrom: committed, paths }
+  const fieldPathMemoryRef = useRef(createFieldPathMemory())
+  const loadedRows = storeRef.current.rows()
+  useEffect(() => {
+    let nextBatch: ReturnType<typeof setTimeout> | null = null
+    const readBatch = () => {
+      const memory = fieldPathMemoryRef.current
+      const pathsBefore = memory.sortedPaths()
+      const rowsLeft = memory.readNextBatch(loadedRows)
+      nextBatch = rowsLeft ? setTimeout(readBatch, 0) : null
+      if (memory.sortedPaths() !== pathsBefore) bump()
     }
-    return proposalsFor(text, knownFieldPathsRef.current.paths)
-  }, [])
+    readBatch()
+    return () => {
+      if (nextBatch !== null) clearTimeout(nextBatch)
+    }
+  }, [loadedRows])
+  const filterProposals = useCallback((text: string) => proposalsFor(text, fieldPathMemoryRef.current.sortedPaths()), [])
 
   const handlePillClick = () => {
     const decision = nextPause(

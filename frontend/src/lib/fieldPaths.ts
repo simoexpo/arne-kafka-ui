@@ -3,9 +3,8 @@ import type { MessageOut } from '../api/types'
 // Field paths for autocomplete, extracted from the window's own JSON-able
 // values. Scalar leaves only —
 // the grammar's path filters match scalars only. Arrays descend via index 0
-// (owner ruling: `items.0.sku` is directly usable). Caps keep a huge window
-// from stalling typing; callers memoize per rows identity.
-export function extractFieldPaths(rows: readonly MessageOut[], maxRows = 200, maxDepth = 6): string[] {
+// (owner ruling: `items.0.sku` is directly usable).
+export function extractFieldPaths(rows: readonly MessageOut[], maxDepth = 6): string[] {
   const paths = new Set<string>()
   const walk = (node: unknown, prefix: string, depth: number) => {
     if (prefix !== '' && (node === null || typeof node !== 'object')) {
@@ -32,7 +31,7 @@ export function extractFieldPaths(rows: readonly MessageOut[], maxRows = 200, ma
       }
     }
   }
-  for (const m of rows.slice(0, maxRows)) {
+  for (const m of rows) {
     if (!m.value || m.value.encoding === 'decode_error') continue
     try {
       walk(JSON.parse(m.value.text), '', 0)
@@ -43,17 +42,39 @@ export function extractFieldPaths(rows: readonly MessageOut[], maxRows = 200, ma
   return [...paths].sort()
 }
 
-const MAX_REMEMBERED_FIELD_PATHS = 2000
+const MAX_REMEMBERED_FIELD_PATHS = 1000
 
 export function rememberFieldPaths(
-  known: readonly string[],
+  knownOldestFirst: readonly string[],
   seenNow: readonly string[],
   cap = MAX_REMEMBERED_FIELD_PATHS,
 ): string[] {
-  const remembered = new Set(known)
-  for (const path of seenNow) {
-    if (remembered.size >= cap) break
-    remembered.add(path)
+  const seenAgain = new Set(seenNow)
+  const notSeenNow = knownOldestFirst.filter((path) => !seenAgain.has(path))
+  return [...notSeenNow, ...seenAgain].slice(-cap)
+}
+
+const MAX_ROWS_READ_PER_BATCH = 200
+
+export function createFieldPathMemory(cap = MAX_REMEMBERED_FIELD_PATHS) {
+  const pathsByRow = new WeakMap<MessageOut, readonly string[]>()
+  let oldestFirst: string[] = []
+  let sorted: readonly string[] = []
+  return {
+    sortedPaths: () => sorted,
+    readNextBatch(loadedRows: readonly MessageOut[]): boolean {
+      const unreadRows = loadedRows.filter((row) => !pathsByRow.has(row))
+      const batch = unreadRows.slice(0, MAX_ROWS_READ_PER_BATCH)
+      if (batch.length === 0) return false
+      for (const row of batch) pathsByRow.set(row, extractFieldPaths([row]))
+      const pathsOf = (rows: readonly MessageOut[]) => rows.flatMap((row) => pathsByRow.get(row) ?? [])
+      let remembered = rememberFieldPaths(oldestFirst, pathsOf(batch), Infinity)
+      if (remembered.length > cap) remembered = rememberFieldPaths(remembered, pathsOf(loadedRows), cap)
+      oldestFirst = remembered
+      const nextSorted = [...oldestFirst].sort()
+      const pathsChanged = nextSorted.length !== sorted.length || nextSorted.some((path, i) => path !== sorted[i])
+      if (pathsChanged) sorted = nextSorted
+      return unreadRows.length > batch.length
+    },
   }
-  return [...remembered].sort()
 }

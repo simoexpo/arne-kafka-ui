@@ -397,3 +397,12 @@ export function parseFilterQuery(text: string): ParsedFilterQuery {
 
   return { api: { filter: 'contains', q: text }, predicate: containsPredicate(text) }
 }
+
+export function isAwaitingFilterValue(text: string): boolean {
+  const lower = text.toLowerCase()
+  const halfTypedNotEquals = lower === 'key!' || lower === 'value!'
+  if (halfTypedNotEquals) return true
+  const { api } = parseFilterQuery(text)
+  const isKeyOrValueExpression = api !== null && api.filter !== 'contains'
+  return isKeyOrValueExpression && api.q.trim() === ''
+}
