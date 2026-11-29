@@ -1233,6 +1233,71 @@ pub struct TopicConsumers {
     pub as_of: i64,
 }
 
+const GROUPS_INSPECTED_AT_A_TIME: usize = 8;
+
+fn inspection_for_topic(
+    handle: &ClusterHandle,
+    topic: &str,
+    g: &GroupMembership,
+    now: i64,
+) -> (Inspection, Option<i64>) {
+    use super::group_lag_cache::{Classification, classify};
+    // The tier is a property of THIS read: a group that shows nothing
+    // on this topic is worth re-reading once a minute, even though the
+    // same shared entry may be serving another view at 8s.
+    // Probed without cloning the group's rows: this only asks whether
+    // the topic appears at all.
+    let shows_rows_here = handle
+        .group_lag
+        .with(&g.group_id, |snapshot| snapshot.covers(topic))
+        .unwrap_or(false);
+    let describe_ttl = if shows_rows_here {
+        super::group_lag_cache::LIVE_TTL_MS
+    } else {
+        super::group_lag_cache::IDLE_TTL_MS
+    };
+    // A KIP-848 group ships no assignment blob, so the roster cannot
+    // say where it is. Asking its coordinator costs the same one
+    // request the fail-open OffsetFetch would have cost, and answers
+    // the question instead of guessing.
+    let assignments = match needs_coordinator_describe(&g.group_type) {
+        false => g.member_topics.clone(),
+        true => match group_description_cached(handle, &g.group_id, describe_ttl, now) {
+            Ok(d) => d
+                .value
+                .members
+                .iter()
+                .map(|m| {
+                    m.assigned
+                        .as_ref()
+                        .map(|a| a.iter().map(|(t, _)| t.clone()).collect())
+                })
+                .collect(),
+            // Undescribable: fall back to the blob, which for this
+            // protocol is empty and so fails open into an inspection.
+            Err(_) => g.member_topics.clone(),
+        },
+    };
+    let class = classify(&assignments, topic);
+    if class == Classification::MovedAway {
+        return (Inspection::Skipped, None);
+    }
+    let ttl = commits_ttl(&class, shows_rows_here);
+    let outcome = group_lag_cached(handle, &g.group_id, ttl, now);
+    let pair_at = outcome.as_ref().ok().map(|e| e.sampled_at);
+    // Trouble on another topic is none of this tab's business; only a
+    // gap in THIS topic's partitions makes its total unstateable.
+    let missing_here = outcome
+        .as_ref()
+        .ok()
+        .map_or(0, |e| e.value.unreadable_on(topic));
+    let narrowed = outcome
+        .map(|e| e.value.narrowed(Some(topic)))
+        .map_err(|e| lag_error_reason(&e));
+    let inspection = inspection_of(&g.group_id, &g.state, &class, narrowed, missing_here);
+    (inspection, pair_at)
+}
+
 /// Owner design 2026-08-19. One group-list call classifies every group via
 /// its members' assignment blobs; only a topic's current consumers and the
 /// unfilterable groups (empty or undecodable — fail open) are OffsetFetched,
@@ -1246,7 +1311,6 @@ pub async fn topic_consumers(
     topic: String,
 ) -> Result<TopicConsumers, ApiError> {
     tokio::task::spawn_blocking(move || {
-        use super::group_lag_cache::{Classification, classify};
         let now = now_ms();
         // The SAME roster the consumers list reads: who exists, and what each
         // live member is assigned to. One group-list call per window now serves
@@ -1256,60 +1320,12 @@ pub async fn topic_consumers(
         let mut groups = Vec::new();
         let mut unchecked = Vec::new();
         let mut oldest_served: Option<i64> = None;
-        for g in &roster.groups {
-            // The tier is a property of THIS read: a group that shows nothing
-            // on this topic is worth re-reading once a minute, even though the
-            // same shared entry may be serving another view at 8s.
-            // Probed without cloning the group's rows: this only asks whether
-            // the topic appears at all.
-            let shows_rows_here = handle
-                .group_lag
-                .with(&g.group_id, |snapshot| snapshot.covers(&topic))
-                .unwrap_or(false);
-            let describe_ttl = if shows_rows_here {
-                super::group_lag_cache::LIVE_TTL_MS
-            } else {
-                super::group_lag_cache::IDLE_TTL_MS
-            };
-            // A KIP-848 group ships no assignment blob, so the roster cannot
-            // say where it is. Asking its coordinator costs the same one
-            // request the fail-open OffsetFetch would have cost, and answers
-            // the question instead of guessing.
-            let assignments = match needs_coordinator_describe(&g.group_type) {
-                false => g.member_topics.clone(),
-                true => match group_description_cached(&handle, &g.group_id, describe_ttl, now) {
-                    Ok(d) => d
-                        .value
-                        .members
-                        .iter()
-                        .map(|m| {
-                            m.assigned
-                                .as_ref()
-                                .map(|a| a.iter().map(|(t, _)| t.clone()).collect())
-                        })
-                        .collect(),
-                    // Undescribable: fall back to the blob, which for this
-                    // protocol is empty and so fails open into an inspection.
-                    Err(_) => g.member_topics.clone(),
-                },
-            };
-            let class = classify(&assignments, &topic);
-            if class == Classification::MovedAway {
-                continue;
-            }
-            let ttl = commits_ttl(&class, shows_rows_here);
-            let outcome = group_lag_cached(&handle, &g.group_id, ttl, now);
-            let pair_at = outcome.as_ref().ok().map(|e| e.sampled_at);
-            // Trouble on another topic is none of this tab's business; only a
-            // gap in THIS topic's partitions makes its total unstateable.
-            let missing_here = outcome
-                .as_ref()
-                .ok()
-                .map_or(0, |e| e.value.unreadable_on(&topic));
-            let narrowed = outcome
-                .map(|e| e.value.narrowed(Some(&topic)))
-                .map_err(|e| lag_error_reason(&e));
-            match inspection_of(&g.group_id, &g.state, &class, narrowed, missing_here) {
+        let inspections =
+            crate::util::map_several_at_a_time(GROUPS_INSPECTED_AT_A_TIME, &roster.groups, |g| {
+                inspection_for_topic(&handle, &topic, g, now)
+            });
+        for (inspection, pair_at) in inspections {
+            match inspection {
                 Inspection::Listed(row) => {
                     // Every listed row rests on a real sample, including one
                     // that says "assigned but nothing committed yet".
