@@ -55,7 +55,7 @@ or the size of the cluster. When nobody is looking, the
 only traffic left is the Kafka client library's own periodic housekeeping.
 
 <div align="center">
-<img src="docs/images/tour.gif" alt="A tour of Arne: overview, topics, live tail, consumer groups" width="900">
+<img src="docs/images/tour.gif" alt="A tour of Arne: overview, topics, live tail, an opened message, filtering, publishing, consumer groups" width="900">
 </div>
 
 ## Quick start
@@ -83,6 +83,8 @@ Arne is a viewer unless a cluster opts into an action: `actions.reset_offsets:
 true` lets it reset consumer group offsets, `actions.publish: true` lets it
 publish messages. Without the first, the group page hands you the matching
 kafka-cli command instead; without the second, there is no publish button.
+Publishing is text only: a topic whose subject holds a schema is refused,
+with the reason, because Arne does not encode against a schema.
 
 ## What it does
 
@@ -91,9 +93,10 @@ kafka-cli command instead; without the second, there is no publish button.
 | **Overview** | Cluster health, brokers, and the topics worth looking at first |
 | **Topics** | Partitions, replication, and the worst partition's in-sync count — flagged when ISR < RF |
 | **Messages** | Browse, filter and live-tail. Jump to an offset, a timestamp, the beginning or now |
-| **Filtering** | `key=`, `value:`, JSON paths (`value.customer.id=42`), negation, numeric comparison, with autocomplete |
+| **Filtering** | `key=`, `value:`, JSON paths (`value.customer.id=42`), negation, numeric comparison. The box suggests the fields seen in the loaded messages, and when the loaded window already holds every match a filter narrows it in place instead of reading again |
 | **Decoding** | JSON, Avro, Protobuf and Schema Registry-framed payloads — failures shown, never skipped |
-| **Actions** | Each behind its own per-cluster opt-in: reset a group's offsets (earliest, latest, an offset, an instant) after a per-partition preview, and publish messages — single or a list. Elsewhere, the matching kafka-cli command |
+| **Actions** | Each behind its own per-cluster opt-in: reset a group's offsets (earliest, latest, an offset, an instant) after a per-partition preview, and publish messages — single or a list, or a text message sent again from its row. A keyed message lands on the partition a Java or librdkafka producer would choose. Elsewhere, the matching kafka-cli command |
+| **Access** | What the configured credentials may do on the cluster, on each topic and on each group, as the brokers report it |
 | **Consumers** | Groups, state, protocol, members and lag; per-partition ownership, idle members, unassigned partitions |
 | **Schemas** | Subjects, versions, compatibility level and a compatibility checker |
 | **Multi-cluster** | As many as you like in one config; one broken cluster never blanks the page |
@@ -105,8 +108,10 @@ kafka-cli command instead; without the second, there is no publish button.
 
 ### Scope today
 
-v1 covers observation: cluster, topics, messages, consumer groups and schemas.
-Write operations come next, starting with consumer-group offset management.
+Arne observes: cluster, topics, messages, consumer groups and schemas. It
+writes in two guarded ways, each a per-cluster opt-in: resetting a consumer
+group's offsets and publishing text messages. Creating or altering topics,
+ACLs and schemas is not there.
 
 ### Kafka 4 and KIP-848
 
@@ -144,7 +149,7 @@ cp config.example.yaml config.yaml   # then point it at your cluster(s)
 
 just dev              # backend on :8080 + vite dev server (proxies /api to it)
 just test             # backend + frontend test suites
-just lint             # clippy + frontend build
+just lint             # clippy + oxlint + type check
 just docker           # build the production image
 just playground       # local Kafka + schema registry + demo producers
 just smoke            # end-to-end smoke check (needs Google Chrome)
@@ -160,7 +165,7 @@ cd backend && cargo test                        # test
 cd frontend && npx vitest run
 
 cd backend && cargo clippy --all-targets -- -D warnings   # lint
-cd frontend && npm run build
+cd frontend && npm run lint && npx tsc -b
 
 docker build -t arne-kafka-ui:dev .             # image
 docker compose -f docker-compose.dev.yml up -d  # playground
