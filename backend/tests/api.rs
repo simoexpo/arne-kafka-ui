@@ -726,6 +726,76 @@ async fn topic_consumers_lists_every_group_reading_the_topic() {
     // `watermarks_are_shared_across_requests_not_refetched`.
 }
 
+#[tokio::test]
+async fn topic_consumers_answers_running_and_stopped_groups_separately() {
+    let bootstrap = start_kafka().await;
+    create_topic(&bootstrap, "split-topic", 1).await;
+    produce(&bootstrap, "split-topic", 6).await;
+    consume_and_commit(&bootstrap, "split-topic", "split-stopped", 2).await;
+    let _live = spawn_live_consumer(&bootstrap, "split-topic", "split-live");
+    let state = state_for(&bootstrap, vec![]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let (_, body) = get_json(app(state.clone()), "/api/clusters/test/groups/split-live").await;
+        if body["state"] == "Stable" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "live consumer never joined");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let ids = |body: &serde_json::Value| -> Vec<String> {
+        body["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["group_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let (status, running) = get_json(
+        app(state.clone()),
+        "/api/clusters/test/topics/split-topic/consumers?groups=running",
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert!(ids(&running).contains(&"split-live".to_string()));
+    assert!(!ids(&running).contains(&"split-stopped".to_string()));
+    assert!(running["not_running_groups_on_cluster"].as_u64().unwrap() >= 1);
+    assert!(running["roster_as_of"].as_i64().unwrap() > 0);
+    assert_eq!(
+        handle_of(&state).offset_fetch_count("*", "split-stopped"),
+        0,
+        "the running half never asks about a stopped group"
+    );
+
+    let (status, not_running) = get_json(
+        app(state.clone()),
+        "/api/clusters/test/topics/split-topic/consumers?groups=not_running",
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert!(ids(&not_running).contains(&"split-stopped".to_string()));
+    assert!(!ids(&not_running).contains(&"split-live".to_string()));
+    assert!(not_running["roster_as_of"].as_i64().unwrap() >= running["roster_as_of"].as_i64().unwrap());
+}
+
+#[tokio::test]
+async fn topic_consumers_refuses_a_half_it_does_not_know() {
+    let bootstrap = start_kafka().await;
+    let state = state_for(&bootstrap, vec![]);
+
+    let (status, body) = get_json(
+        app(state),
+        "/api/clusters/test/topics/any-topic/consumers?groups=sleeping",
+    )
+    .await;
+
+    assert_eq!(status, 400);
+    assert_eq!(body["code"], "bad_request");
+}
+
 /// Owner ruling 2026-08-19: a live group whose members are all assigned to
 /// OTHER topics has ended its relationship with this topic — its residual
 /// committed offsets stay visible on the group's own detail page, but the

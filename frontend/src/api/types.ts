@@ -139,6 +139,8 @@ export interface TopicConsumers {
   groups: TopicGroupLag[]
   unchecked: UncheckedGroup[]
   as_of: number
+  roster_as_of: number
+  not_running_groups_on_cluster: number
 }
 
 export interface GroupSummary {

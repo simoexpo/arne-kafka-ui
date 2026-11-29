@@ -3,7 +3,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::util::now_ms;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use serde_json::json;
 
 pub async fn list(
@@ -71,9 +71,16 @@ pub async fn throughput(
 pub async fn consumers(
     State(state): State<AppState>,
     Path((cluster, topic)): Path<(String, String)>,
+    Query(params): Query<ConsumersQuery>,
 ) -> Result<Json<admin::TopicConsumers>, ApiError> {
+    let asked = admin::groups_asked_from(params.groups.as_deref())?;
     let handle = state.registry.get(&cluster)?;
-    Ok(Json(admin::topic_consumers(handle, topic).await?))
+    Ok(Json(admin::topic_consumers(handle, topic, asked).await?))
+}
+
+#[derive(serde::Deserialize)]
+pub struct ConsumersQuery {
+    pub groups: Option<String>,
 }
 
 pub async fn publish_check(

@@ -9,7 +9,7 @@ import * as client from '../api/client'
 vi.mock('../api/client', async (importOriginal) => ({
   ...(await importOriginal<typeof client>()),
   getTopicDetail: vi.fn(),
-  getTopicConsumers: vi.fn().mockResolvedValue({ topic: 'orders', groups: [], unchecked: [], as_of: 0 }),
+  getTopicConsumers: vi.fn().mockResolvedValue({ topic: 'orders', groups: [], unchecked: [], as_of: 0, roster_as_of: 0, not_running_groups_on_cluster: 0 }),
   getThroughput: vi.fn().mockResolvedValue({ topic: 'orders', samples: [], as_of: null }),
   getClusters: vi.fn().mockResolvedValue({
     clusters: [{ name: 'prod', status: 'healthy', broker_count: 1, error: null, bootstrap: 'b:9092', sasl: null, actions: { reset_offsets: true, publish: true } }],

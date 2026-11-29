@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useEffect, useRef, useState } from 'react'
+import { useQuery, type UseQueryResult } from '@tanstack/react-query'
 import { getThroughput, getTopicConsumers } from '../api/client'
 import { Link } from '@tanstack/react-router'
 import { Panel } from '../components/Panel'
@@ -8,7 +8,8 @@ import { Sparkline } from '../components/Sparkline'
 import { Hint } from '../components/Hint'
 import { formatAgo } from '../lib/format'
 import { statedLag } from '../lib/lag'
-import type { TopicGroupLag } from '../api/types'
+import { FAILED_BEFORE_ANSWERING, NO_SECTIONS, sectionsShown, type HalfAnswer, type Sections } from '../lib/consumerSections'
+import type { TopicConsumers, TopicGroupLag } from '../api/types'
 
 function LagBound({ total, unreadable }: { total: number; unreadable: number }) {
   const { text, title } = statedLag(total, unreadable)
@@ -20,6 +21,8 @@ function LagBound({ total, unreadable }: { total: number; unreadable: number }) 
   )
 }
 
+const RECHECKING_TITLE = 'this group just stopped or restarted; its state shows once running and stopped groups have both been read again'
+
 const NO_COMMIT_TITLE = "this group holds an assignment but hasn't committed an offset yet, so its position is unknown"
 
 export function ConsumersTab({ cluster, topic }: { cluster: string; topic: string }) {
@@ -28,11 +31,30 @@ export function ConsumersTab({ cluster, topic }: { cluster: string; topic: strin
     queryFn: ({ signal }) => getThroughput(cluster, topic, signal),
     refetchInterval: 10_000,
   })
-  const consumers = useQuery({
-    queryKey: ['consumers', cluster, topic],
-    queryFn: ({ signal }) => getTopicConsumers(cluster, topic, signal),
+  const running = useQuery({
+    queryKey: ['consumers', cluster, topic, 'running'],
+    queryFn: ({ signal }) => getTopicConsumers(cluster, topic, 'running', signal),
     refetchInterval: 10_000,
   })
+  const notRunning = useQuery({
+    queryKey: ['consumers', cluster, topic, 'not_running'],
+    queryFn: ({ signal }) => getTopicConsumers(cluster, topic, 'not_running', signal),
+    refetchInterval: 10_000,
+  })
+  const viewed = `${cluster}/${topic}`
+  const shownBefore = useRef<{ viewed: string; sections: Sections }>({ viewed, sections: NO_SECTIONS })
+  const shown = sectionsShown(
+    shownBefore.current.viewed === viewed ? shownBefore.current.sections : NO_SECTIONS,
+    halfAnswerOf(running),
+    halfAnswerOf(notRunning),
+  )
+  useEffect(() => {
+    shownBefore.current = { viewed, sections: shown }
+  })
+  const stoppedOnCluster = running.data?.not_running_groups_on_cluster
+  const groups = [...shown.running, ...shown.notRunning]
+  const uncheckedByEither = [...(running.data?.unchecked ?? []), ...(notRunning.data?.unchecked ?? [])]
+  const unchecked = uncheckedByEither.filter((u, at) => uncheckedByEither.findIndex((other) => other.group_id === u.group_id) === at)
   const allSamples = throughput.data?.samples ?? []
   const latest = allSamples.at(-1)
   const windowMinutes = 15
@@ -73,25 +95,33 @@ export function ConsumersTab({ cluster, topic }: { cluster: string; topic: strin
       </Panel>
       <Panel
         title="Consumer groups"
-        action={<StalenessChip asOf={consumers.data?.as_of ?? null} refreshing={consumers.isFetching} failed={consumers.isError} />}
-        error={consumers.error}
-        loading={consumers.isPending}
-        hasData={consumers.data !== undefined}
+        action={<StalenessChip asOf={olderOf(running.data?.as_of, notRunning.data?.as_of)} refreshing={running.isFetching || notRunning.isFetching} failed={running.isError || notRunning.isError} />}
+        error={running.error}
+        loading={running.isPending}
+        hasData={running.data !== undefined || (running.isError && notRunning.data !== undefined)}
       >
-        {consumers.data && consumers.data.groups.length === 0 && (
+        {running.data && notRunning.data && groups.length === 0 && (
           <p className="text-sm text-zinc-500">no consumer groups are reading this topic</p>
         )}
         <div className="space-y-2">
-          {consumers.data?.groups.map((g) => (
-            <GroupRow key={g.group_id} cluster={cluster} group={g} />
+          {groups.map((g) => (
+            <GroupRow key={g.group_id} cluster={cluster} group={g} rechecking={shown.heldOver.includes(g.group_id)} />
           ))}
         </div>
-        {consumers.data && consumers.data.unchecked.length > 0 && (
+        {notRunning.isPending && (
+          <p className="mt-2 text-xs text-zinc-500">
+            checking {stoppedOnCluster === undefined ? 'the' : stoppedOnCluster} stopped {stoppedOnCluster === 1 ? 'group' : 'groups'} for offsets on this topic
+          </p>
+        )}
+        {notRunning.isError && (
+          <p data-testid="stopped-groups-failed" className="mt-2 text-xs text-red-600 dark:text-red-400">
+            stopped groups couldn't be checked, so some may be missing here: {messageOf(notRunning.error)}
+          </p>
+        )}
+        {unchecked.length > 0 && (
           <p data-testid="unchecked-groups" className="mt-2 text-xs text-amber-700 dark:text-amber-500">
-            {consumers.data.unchecked.length}{' '}
-            {consumers.data.unchecked.length === 1 ? "group couldn't" : "groups couldn't"} be checked, so
-            they may or may not read this topic:{' '}
-            {consumers.data.unchecked.map((u) => `${u.group_id} (${u.error})`).join(', ')}
+            {unchecked.length} {unchecked.length === 1 ? "group couldn't" : "groups couldn't"} be checked, so they may or may not
+            read this topic: {unchecked.map((u) => `${u.group_id} (${u.error})`).join(', ')}
           </p>
         )}
       </Panel>
@@ -99,7 +129,19 @@ export function ConsumersTab({ cluster, topic }: { cluster: string; topic: strin
   )
 }
 
-function GroupRow({ cluster, group }: { cluster: string; group: TopicGroupLag }) {
+function halfAnswerOf(answer: UseQueryResult<TopicConsumers>): HalfAnswer | null {
+  if (answer.data) return { groups: answer.data.groups, rosterAsOf: answer.data.roster_as_of, failed: answer.isError }
+  return answer.isError ? FAILED_BEFORE_ANSWERING : null
+}
+
+function olderOf(one: number | undefined, other: number | undefined): number | null {
+  if (one === undefined || other === undefined) return one ?? other ?? null
+  return Math.min(one, other)
+}
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+function GroupRow({ cluster, group, rechecking }: { cluster: string; group: TopicGroupLag; rechecking: boolean }) {
   const [open, setOpen] = useState(false)
   return (
     <details
@@ -122,7 +164,14 @@ function GroupRow({ cluster, group }: { cluster: string; group: TopicGroupLag })
             <path d="M4.5 1.5h6v6M10.5 1.5 5 7M8 10.5H1.5V4" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
         </Link>
-        <span className="text-xs text-zinc-500">{group.state}</span>
+        {rechecking ? (
+          <span className="text-xs text-amber-700 dark:text-amber-500">
+            rechecking
+            <Hint text={RECHECKING_TITLE} />
+          </span>
+        ) : (
+          <span className="text-xs text-zinc-500">{group.state}</span>
+        )}
         <span className="ml-auto">
           lag{' '}
           {group.total_lag === null ? (

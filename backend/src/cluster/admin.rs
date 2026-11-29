@@ -1231,6 +1231,38 @@ pub struct TopicConsumers {
     pub groups: Vec<TopicGroupLag>,
     pub unchecked: Vec<UncheckedGroup>,
     pub as_of: i64,
+    pub roster_as_of: i64,
+    pub not_running_groups_on_cluster: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GroupsAsked {
+    All,
+    Running,
+    NotRunning,
+}
+
+pub fn groups_asked_from(param: Option<&str>) -> Result<GroupsAsked, ApiError> {
+    match param {
+        None => Ok(GroupsAsked::All),
+        Some("running") => Ok(GroupsAsked::Running),
+        Some("not_running") => Ok(GroupsAsked::NotRunning),
+        Some(other) => Err(ApiError::bad_request(format!(
+            "groups must be running or not_running, not {other}"
+        ))),
+    }
+}
+
+fn is_running(state: &str) -> bool {
+    !matches!(state, "Empty" | "Dead")
+}
+
+fn is_asked(asked: GroupsAsked, state: &str) -> bool {
+    match asked {
+        GroupsAsked::All => true,
+        GroupsAsked::Running => is_running(state),
+        GroupsAsked::NotRunning => !is_running(state),
+    }
 }
 
 const GROUPS_INSPECTED_AT_A_TIME: usize = 8;
@@ -1309,6 +1341,7 @@ fn inspection_for_topic(
 pub async fn topic_consumers(
     handle: Arc<ClusterHandle>,
     topic: String,
+    asked: GroupsAsked,
 ) -> Result<TopicConsumers, ApiError> {
     tokio::task::spawn_blocking(move || {
         let now = now_ms();
@@ -1317,11 +1350,17 @@ pub async fn topic_consumers(
         // every tab and every topic (owner ruling 2026-08-20) — the cost being
         // that classification is as old as the roster.
         let roster = group_roster_cached(&handle, GROUPS_TTL_MS)?;
+        let groups_asked: Vec<&GroupMembership> = roster
+            .groups
+            .iter()
+            .filter(|g| is_asked(asked, &g.state))
+            .collect();
+        let not_running_groups_on_cluster = roster.groups.iter().filter(|g| !is_running(&g.state)).count();
         let mut groups = Vec::new();
         let mut unchecked = Vec::new();
         let mut oldest_served: Option<i64> = None;
         let inspections =
-            crate::util::map_several_at_a_time(GROUPS_INSPECTED_AT_A_TIME, &roster.groups, |g| {
+            crate::util::map_several_at_a_time(GROUPS_INSPECTED_AT_A_TIME, &groups_asked, |g| {
                 inspection_for_topic(&handle, &topic, g, now)
             });
         for (inspection, pair_at) in inspections {
@@ -1347,6 +1386,8 @@ pub async fn topic_consumers(
             groups,
             unchecked,
             as_of: oldest_served.unwrap_or(roster.as_of),
+            roster_as_of: roster.as_of,
+            not_running_groups_on_cluster,
         })
     })
     .await
@@ -1678,6 +1719,28 @@ mod tests {
     use super::super::group_lag_cache::Classification;
     use super::super::{ClusterHealth, HealthStatus};
     use super::*;
+
+    #[test]
+    fn the_half_asked_is_read_from_the_request_and_all_groups_when_unsaid() {
+        assert_eq!(groups_asked_from(None).unwrap(), GroupsAsked::All);
+        assert_eq!(groups_asked_from(Some("running")).unwrap(), GroupsAsked::Running);
+        assert_eq!(groups_asked_from(Some("not_running")).unwrap(), GroupsAsked::NotRunning);
+        assert_eq!(groups_asked_from(Some("sleeping")).unwrap_err().code, "bad_request");
+    }
+
+    #[test]
+    fn a_group_with_no_members_is_not_running_and_every_other_state_is() {
+        for stopped in ["Empty", "Dead"] {
+            assert!(is_asked(GroupsAsked::NotRunning, stopped), "{stopped}");
+            assert!(!is_asked(GroupsAsked::Running, stopped), "{stopped}");
+            assert!(is_asked(GroupsAsked::All, stopped), "{stopped}");
+        }
+        for live in ["Stable", "PreparingRebalance", "CompletingRebalance", "Unknown"] {
+            assert!(is_asked(GroupsAsked::Running, live), "{live}");
+            assert!(!is_asked(GroupsAsked::NotRunning, live), "{live}");
+            assert!(is_asked(GroupsAsked::All, live), "{live}");
+        }
+    }
 
     fn head(topic: &str, partition: i32) -> (String, i32) {
         (topic.to_string(), partition)

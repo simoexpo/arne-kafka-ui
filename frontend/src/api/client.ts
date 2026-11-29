@@ -65,7 +65,8 @@ export const getClusters = (signal?: AbortSignal) => fetchJson<ClustersResponse>
 export const getOverview = (c: string, signal?: AbortSignal) => fetchJson<Overview>(`/api/clusters/${enc(c)}/overview`, signal)
 export const getTopics = (c: string, signal?: AbortSignal) => fetchJson<TopicList>(`/api/clusters/${enc(c)}/topics`, signal)
 export const getTopicDetail = (c: string, t: string, signal?: AbortSignal) => fetchJson<TopicDetail>(`/api/clusters/${enc(c)}/topics/${enc(t)}`, signal)
-export const getTopicConsumers = (c: string, t: string, signal?: AbortSignal) => fetchJson<TopicConsumers>(`/api/clusters/${enc(c)}/topics/${enc(t)}/consumers`, signal)
+export const getTopicConsumers = (c: string, t: string, groups: 'running' | 'not_running', signal?: AbortSignal) =>
+  fetchJson<TopicConsumers>(`/api/clusters/${enc(c)}/topics/${enc(t)}/consumers?groups=${groups}`, signal)
 export const getThroughput = (c: string, t: string, signal?: AbortSignal) => fetchJson<Throughput>(`/api/clusters/${enc(c)}/topics/${enc(t)}/throughput`, signal)
 export const getGroups = (c: string, signal?: AbortSignal) => fetchJson<GroupList>(`/api/clusters/${enc(c)}/groups`, signal)
 // Only the visible page's groups: lag costs one broker request per group, so
