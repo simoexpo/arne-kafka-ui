@@ -441,10 +441,7 @@ impl ClusterHandle {
     /// saturation just keeps probing at every subsequent check.
     pub(crate) fn record_shared_failure(&self) -> u32 {
         self.health_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_add(1))
-            })
-            .expect("closure never returns None")
+            .update(Ordering::SeqCst, Ordering::SeqCst, |n| n.saturating_add(1))
             .saturating_add(1)
     }
 
@@ -659,6 +656,31 @@ mod tests {
         assert_eq!(handle.record_shared_failure(), u32::MAX);
         handle.reset_shared_failures();
         assert_eq!(handle.record_shared_failure(), 1);
+    }
+
+    #[test]
+    fn concurrent_failures_each_get_their_own_count() {
+        let handle = ClusterHandle::connect(base("a")).expect("lazy create");
+        let recorders = 8;
+        let failures_per_recorder = 500;
+        let mut counts: Vec<u32> = std::thread::scope(|scope| {
+            let running: Vec<_> = (0..recorders)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..failures_per_recorder)
+                            .map(|_| handle.record_shared_failure())
+                            .collect::<Vec<u32>>()
+                    })
+                })
+                .collect();
+            running
+                .into_iter()
+                .flat_map(|recorder| recorder.join().expect("recorder finished"))
+                .collect()
+        });
+        counts.sort_unstable();
+        let every_count_once: Vec<u32> = (1..=recorders * failures_per_recorder).collect();
+        assert_eq!(counts, every_count_once);
     }
 
     /// Owner ruling 2026-11-04: one missed probe must not paint a cluster red

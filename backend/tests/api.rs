@@ -2245,13 +2245,12 @@ async fn publish_writes_each_message_where_asked_and_the_timeline_reads_them_bac
 fn java_client_partition(key: &[u8], partitions: u32) -> u32 {
     const M: u32 = 0x5bd1_e995;
     let mut h: u32 = 0x9747_b28c ^ key.len() as u32;
-    let mut chunks = key.chunks_exact(4);
-    for chunk in &mut chunks {
-        let mut k = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).wrapping_mul(M);
+    let (words, tail) = key.as_chunks::<4>();
+    for word in words {
+        let mut k = u32::from_le_bytes(*word).wrapping_mul(M);
         k ^= k >> 24;
         h = h.wrapping_mul(M) ^ k.wrapping_mul(M);
     }
-    let tail = chunks.remainder();
     if !tail.is_empty() {
         for (i, byte) in tail.iter().enumerate() {
             h ^= u32::from(*byte) << (8 * i);
