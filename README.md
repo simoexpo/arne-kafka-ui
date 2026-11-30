@@ -101,11 +101,6 @@ with the reason, because Arne does not encode against a schema.
 | **Schemas** | Subjects, versions, compatibility level and a compatibility checker |
 | **Multi-cluster** | As many as you like in one config; one broken cluster never blanks the page |
 
-<div align="center">
-<img src="docs/images/consumers.png" alt="Consumer groups with lag and protocol" width="440">
-<img src="docs/images/group-detail.png" alt="A consumer group's members and per-partition ownership" width="440">
-</div>
-
 ### Scope today
 
 Arne observes: cluster, topics, messages, consumer groups and schemas. It

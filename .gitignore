@@ -19,4 +19,4 @@ coverage/
 .DS_Store
 
 # Local README render (see the preview one-liner in the contributing notes).
-readme-preview.html
+readme-preview*.html
