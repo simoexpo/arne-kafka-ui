@@ -1946,7 +1946,7 @@ async fn each_action_is_its_own_opt_in() {
     assert_eq!(body["code"], "edits_disabled");
 }
 
-/// Three messages per partition at timestamps 1s, 2s, 3s, all consumed and
+/// Three messages per partition 1s, 2s and 3s after fixture start, all consumed and
 /// committed by a group that then left — the shape every reset test starts from.
 async fn committed_group(bootstrap: &str, topic: &str, group: &str) {
     create_topic(bootstrap, topic, 2).await;
@@ -2005,11 +2005,15 @@ async fn reset_preview_shows_each_partition_moving_from_committed_to_the_target(
         "an offset past the end is clamped to it"
     );
     assert_eq!(
-        targets(&preview(json!({ "to": "timestamp", "timestamp_ms": 2_000 })).await),
+        targets(
+            &preview(json!({ "to": "timestamp", "timestamp_ms": fixture_time_ms(2_000) })).await
+        ),
         [1, 1]
     );
     assert_eq!(
-        targets(&preview(json!({ "to": "timestamp", "timestamp_ms": 9_000 })).await),
+        targets(
+            &preview(json!({ "to": "timestamp", "timestamp_ms": fixture_time_ms(9_000) })).await
+        ),
         [3, 3],
         "a timestamp after the last message resets to the end"
     );
@@ -2637,7 +2641,7 @@ async fn confluent_framed_message_without_registry_surfaces_as_decode_error_ever
 async fn timeline_first_page_is_globally_ordered_and_paginates_back() {
     let bootstrap = start_kafka().await;
     create_topic(&bootstrap, "tl-topic", 2).await;
-    // interleaved timestamps across partitions: p0 evens, p1 odds, ts = 1000+i*10
+    // interleaved timestamps across partitions: p0 evens, p1 odds, 1000+i*10 ms after fixture start
     for i in 0..30i64 {
         produce_at(
             &bootstrap,
@@ -2802,7 +2806,8 @@ async fn timeline_bad_direction_is_an_in_stream_error_not_a_400() {
 }
 
 /// Fix round 1, C1+C2 (reviewer's exact construction): p0 = [o0@100, o1@300,
-/// o2@300], p1 = [o0@400, o1@400], back limit 3.
+/// o2@300], p1 = [o0@400, o1@400] (offset@ms after fixture start), back
+/// limit 3.
 ///
 /// C1: within an equal-timestamp tie in one partition, `Back` must break
 /// ties by offset *descending* — o2 (the higher offset, same timestamp as
@@ -2890,7 +2895,8 @@ async fn timeline_back_ties_are_lossless_and_not_falsely_exhausted() {
 
 /// Fix round 1, C3 (reviewer's exact construction): p0 = [o0@500, o1@300,
 /// o2@300] (non-monotonic: offset 0 has the *highest* timestamp), p1 =
-/// [o0@100, o1@100], forward limit 3 from beginning.
+/// [o0@100, o1@100] (offset@ms after fixture start), forward limit 3 from
+/// beginning.
 ///
 /// Originally (round 1) this asserted only that the SET of (partition,
 /// offset) covered all 5 — round 1's dropped-offset cursor formula could
@@ -2962,8 +2968,8 @@ async fn timeline_forward_nonmonotonic_timestamps_are_lossless() {
 }
 
 /// Fix round 2, N1 (reviewer's probe H, Back direction — exact
-/// construction): p0 = [o0@900, o1@100], p1 = [o0@800, o1@200], back
-/// limit 2.
+/// construction): p0 = [o0@900, o1@100], p1 = [o0@800, o1@200]
+/// (offset@ms after fixture start), back limit 2.
 ///
 /// Round 1's cursor formula anchored on the *dropped* offsets:
 /// `Back` new position = `max(dropped) + 1`. Here, for `Back`, the
@@ -3128,9 +3134,10 @@ async fn timeline_forward_position_adjacent_drop_does_not_livelock() {
 /// gone; this replaces `timeline_cursor_direction_mismatch_is_400`.
 ///
 /// Fixture: 2 partitions, 20 records each — p0 offset o @ ts=1000+20o, p1
-/// offset o @ ts=1010+20o (all timestamps distinct, so back/forward merge
+/// offset o @ ts=1010+20o, every ts in ms after fixture start as
+/// `fixture_time_ms` counts them (all timestamps distinct, so back/forward merge
 /// order is fully determined: descending ts strictly alternates p1,p0 for
-/// equal offsets). A back page anchored at ts_ms=1200 (resolves to offset
+/// equal offsets). A back page anchored at ts=1200 (resolves to offset
 /// 10 in both partitions) with `limit=6` takes, newest-first: p1:9(1190),
 /// p0:9(1180), p1:8(1170), p0:8(1160), p1:7(1150), p0:7(1140) — so
 /// M = {(0,7),(0,8),(0,9),(1,7),(1,8),(1,9)}, continuation cursor positions
@@ -3157,7 +3164,10 @@ async fn timeline_direction_flip_reads_back_pages_continuation_forward_and_gets_
 
     let back = collect_sse(
         app(state.clone()),
-        "/api/clusters/test/topics/tl-flip-topic/timeline?direction=back&limit=6&anchor=timestamp&ts_ms=1200",
+        &format!(
+            "/api/clusters/test/topics/tl-flip-topic/timeline?direction=back&limit=6&anchor=timestamp&ts_ms={}",
+            fixture_time_ms(1200)
+        ),
         200,
     ).await;
     let m = offsets_of(&back);
@@ -3210,7 +3220,7 @@ async fn timeline_direction_flip_reads_back_pages_continuation_forward_and_gets_
 /// anchor=timestamp, `back(anchor)` and `forward(anchor)` split the topic
 /// disjointly and completely per partition — reading upward from a jump's
 /// anchor is gap-free and overlap-free against the downward read. Same
-/// fixture and anchor as the direction-flip test above (ts_ms=1200 resolves
+/// fixture and anchor as the direction-flip test above (ts=1200 resolves
 /// to offset 10 in both partitions), but here each direction is its own
 /// independent anchor request (no cursor involved) with a generous limit/
 /// budget so each single page reaches its true watermark edge.
@@ -3230,7 +3240,10 @@ async fn timeline_anchor_timestamp_back_and_forward_split_disjointly_and_complet
 
     let back = collect_sse(
         app(state.clone()),
-        "/api/clusters/test/topics/tl-anchor-split-topic/timeline?direction=back&limit=500&anchor=timestamp&ts_ms=1200",
+        &format!(
+            "/api/clusters/test/topics/tl-anchor-split-topic/timeline?direction=back&limit=500&anchor=timestamp&ts_ms={}",
+            fixture_time_ms(1200)
+        ),
         200,
     ).await;
     let (_, back_end) = back
@@ -3247,7 +3260,10 @@ async fn timeline_anchor_timestamp_back_and_forward_split_disjointly_and_complet
 
     let forward = collect_sse(
         app(state),
-        "/api/clusters/test/topics/tl-anchor-split-topic/timeline?direction=forward&limit=500&anchor=timestamp&ts_ms=1200",
+        &format!(
+            "/api/clusters/test/topics/tl-anchor-split-topic/timeline?direction=forward&limit=500&anchor=timestamp&ts_ms={}",
+            fixture_time_ms(1200)
+        ),
         200,
     ).await;
     let (_, forward_end) = forward
@@ -3280,11 +3296,11 @@ async fn timeline_anchor_timestamp_back_and_forward_split_disjointly_and_complet
 /// partition at the anchored message's own timestamp instead of pinning
 /// everyone else at their high watermark (`Anchor::Offset`'s old,
 /// deliberately-simpler behavior, which the owner flagged as reading
-/// broken). Same fixture as the timestamp-anchor split test above (ts_ms=
+/// broken). Same fixture as the timestamp-anchor split test above (ts=
 /// 1200 resolves to offset 10 in both partitions) — anchoring at partition
 /// 0 offset 10 (mid-topic, ts=1200) directly, forward, must land EXACTLY
-/// the same set of matches as `anchor=timestamp&ts_ms=1200&direction=
-/// forward` does: the anchored partition's target offset as its own oldest
+/// the same set of matches as a forward timestamp anchor at ts=1200
+/// does: the anchored partition's target offset as its own oldest
 /// row, every other partition aligned at-or-after that instant, and
 /// nothing lost relative to the timestamp-anchor equivalent.
 #[tokio::test]
@@ -4088,7 +4104,7 @@ async fn a_scan_of_several_chunks_opens_no_connection_after_the_first() {
                             .key(&key)
                             .payload(&value)
                             .partition(0)
-                            .timestamp(ts),
+                            .timestamp(fixture_time_ms(ts)),
                         std::time::Duration::from_secs(10),
                     )
                     .await
@@ -4934,12 +4950,21 @@ async fn log_append_time_topic_shows_the_brokers_append_time() {
         &[("message.timestamp.type", "LogAppendTime")],
     )
     .await;
-    let producer_claimed_ts = 1_000i64;
+    let claimed_ms_after_fixture_start = 1_000;
+    let producer_claimed_ts = fixture_time_ms(claimed_ms_after_fixture_start);
     let before = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    produce_at(&bootstrap, topic, 0, "k", "v", producer_claimed_ts).await;
+    produce_at(
+        &bootstrap,
+        topic,
+        0,
+        "k",
+        "v",
+        claimed_ms_after_fixture_start,
+    )
+    .await;
     let state = state_for(&bootstrap, vec![]);
 
     let events = collect_sse(
@@ -5036,7 +5061,7 @@ async fn read_pool_fetches_at_an_exact_offset_and_reuses_its_connection() {
     );
 
     let by_ts = pool
-        .offsets(topic, &[(1, OffsetSpec::Timestamp(1_010))])
+        .offsets(topic, &[(1, OffsetSpec::Timestamp(fixture_time_ms(1_010)))])
         .await
         .unwrap();
     assert_eq!(by_ts, vec![(1, 10)]);

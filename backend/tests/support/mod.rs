@@ -11,7 +11,7 @@ use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
 use rdkafka::message::OwnedHeaders;
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use testcontainers_modules::kafka::apache::Kafka;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -395,6 +395,8 @@ pub async fn create_topic(bootstrap: &str, name: &str, partitions: i32) {
         .unwrap();
 }
 
+const CONSUME_DEADLINE: Duration = Duration::from_secs(30);
+
 pub async fn consume_and_commit(bootstrap: &str, topic: &str, group: &str, count: usize) {
     let bootstrap = bootstrap.to_string();
     let topic = topic.to_string();
@@ -406,14 +408,19 @@ pub async fn consume_and_commit(bootstrap: &str, topic: &str, group: &str, count
             .set("enable.auto.commit", "false");
         let consumer: BaseConsumer = cc.create().unwrap();
         consumer.subscribe(&[&topic]).unwrap();
+        let deadline = std::time::Instant::now() + CONSUME_DEADLINE;
         let mut seen = 0;
-        while seen < count {
+        while seen < count && std::time::Instant::now() < deadline {
             // transient errors (e.g. transport failures while brokers settle)
             // are informational events; keep polling
-            if let Some(Ok(_)) = consumer.poll(Duration::from_secs(10)) {
+            if let Some(Ok(_)) = consumer.poll(Duration::from_secs(1)) {
                 seen += 1;
             }
         }
+        assert_eq!(
+            seen, count,
+            "group {group} read fewer messages than expected on {topic} within {CONSUME_DEADLINE:?}"
+        );
         consumer.commit_consumer_state(CommitMode::Sync).unwrap();
     })
     .await
@@ -595,17 +602,33 @@ pub async fn produce_raw(bootstrap: &str, topic: &str, key: &str, value: &[u8]) 
         .unwrap();
 }
 
-/// Produces a single message with an explicit partition and timestamp — used
-/// by timeline tests to construct interleaved, known cross-partition
-/// timestamps (mirrors `produce`'s string values, but pins `.partition()` and
-/// `.timestamp()` instead of leaving them to the producer's defaults).
+const FIXTURE_AGE: Duration = Duration::from_secs(60 * 60);
+
+static FIXTURE_START_MS: LazyLock<i64> = LazyLock::new(|| {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    (now - FIXTURE_AGE).as_millis() as i64
+});
+
+/// Fixture timestamps count from one hour before the first one was asked for:
+/// recent enough that the broker's retention never deletes them, old enough
+/// that they stay behind anything a test produces at the current time.
+pub fn fixture_time_ms(ms_after_fixture_start: i64) -> i64 {
+    assert!(
+        ms_after_fixture_start < FIXTURE_AGE.as_millis() as i64,
+        "a fixture message {ms_after_fixture_start} ms after fixture start would be stamped in the future"
+    );
+    *FIXTURE_START_MS + ms_after_fixture_start
+}
+
 pub async fn produce_at(
     bootstrap: &str,
     topic: &str,
     partition: i32,
     key: &str,
     value: &str,
-    ts_ms: i64,
+    ms_after_fixture_start: i64,
 ) {
     let producer: FutureProducer = client(bootstrap).create().unwrap();
     producer
@@ -614,31 +637,13 @@ pub async fn produce_at(
                 .key(key)
                 .payload(value)
                 .partition(partition)
-                .timestamp(ts_ms),
+                .timestamp(fixture_time_ms(ms_after_fixture_start)),
             Duration::from_secs(10),
         )
         .await
         .unwrap();
 }
 
-/// Like `produce_at`, called once per `(key, value, ts_ms)` in `records`,
-/// but reusing a single producer across every send instead of building a
-/// fresh one each time.
-///
-/// This matters for more than throughput: a test producing a few hundred
-/// messages via `produce_at` in a loop (a fresh `FutureProducer` — a new
-/// broker connection and metadata round trip — per message) can easily take
-/// 25-30+ real wall-clock seconds. Kafka's own log-retention sweep runs its
-/// *first* pass roughly 30 seconds after broker startup regardless of the
-/// configured check interval; timeline tests deliberately produce with
-/// small, near-epoch-1970 timestamps (`ts_ms` in the low thousands) to get
-/// deterministic cross-partition ordering, and once that first retention
-/// sweep fires, every message with such an ancient `CreateTime` is judged
-/// far older than `log.retention.hours` and silently deleted — the log's
-/// low watermark jumps forward mid-test, and messages the test just wrote
-/// vanish before it ever reads them back. Reusing one producer keeps a
-/// several-hundred-message setup down to low single-digit seconds, safely
-/// under that window.
 pub async fn produce_at_many(
     bootstrap: &str,
     topic: &str,
@@ -646,14 +651,14 @@ pub async fn produce_at_many(
     records: &[(String, String, i64)],
 ) {
     let producer: FutureProducer = client(bootstrap).create().unwrap();
-    for (key, value, ts_ms) in records {
+    for (key, value, ms_after_fixture_start) in records {
         producer
             .send(
                 FutureRecord::to(topic)
                     .key(key)
                     .payload(value)
                     .partition(partition)
-                    .timestamp(*ts_ms),
+                    .timestamp(fixture_time_ms(*ms_after_fixture_start)),
                 Duration::from_secs(10),
             )
             .await
@@ -667,16 +672,18 @@ pub async fn produce_at_many_at_once(
     records: &[(i32, String, String, i64)],
 ) {
     let producer: FutureProducer = client(bootstrap).create().unwrap();
-    let deliveries = records.iter().map(|(partition, key, value, ts_ms)| {
-        producer.send(
-            FutureRecord::to(topic)
-                .key(key)
-                .payload(value)
-                .partition(*partition)
-                .timestamp(*ts_ms),
-            Duration::from_secs(10),
-        )
-    });
+    let deliveries = records
+        .iter()
+        .map(|(partition, key, value, ms_after_fixture_start)| {
+            producer.send(
+                FutureRecord::to(topic)
+                    .key(key)
+                    .payload(value)
+                    .partition(*partition)
+                    .timestamp(fixture_time_ms(*ms_after_fixture_start)),
+                Duration::from_secs(10),
+            )
+        });
     for delivery in futures_util::future::join_all(deliveries).await {
         delivery.unwrap();
     }
